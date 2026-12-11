@@ -181,6 +181,21 @@ func (out *otelConsumer) eventsToLogs(events []publisher.Event, beatInfo *beat.I
 	return pLogs
 }
 
+// EventsToLogs converts Beat events to one plog.Logs exactly as the Beats
+// receivers do, for runtimes that deliver events to an OpenTelemetry
+// consumer without the publisher pipeline (see x-pack/filebeat/jobruntime).
+// Each event becomes one log record whose body holds the event, with the
+// bodymap mapping mode, document id, ingest pipeline and data stream set as
+// the Elasticsearch exporter expects.
+func EventsToLogs(events []beat.Event, beatInfo beat.Info) plog.Logs {
+	out := &otelConsumer{beatInfo: beatInfo, log: beatInfo.Logger.Named("otelconsumer")}
+	wrapped := make([]publisher.Event, len(events))
+	for i := range events {
+		wrapped[i] = publisher.Event{Content: events[i]}
+	}
+	return out.eventsToLogs(wrapped, &beatInfo)
+}
+
 func (out *otelConsumer) String() string {
 	return "otelconsumer"
 }

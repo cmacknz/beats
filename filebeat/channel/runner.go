@@ -105,6 +105,18 @@ func wrapRunnerCreate(f cfgfile.RunnerFactory, edit onCreateWrapper) cfgfile.Run
 	return &onCreateFactory{factory: f, create: edit}
 }
 
+// WithCommonInputSettings applies the settings every input shares (fields,
+// tags, processors, index, pipeline, keep_null, ...) to every client the
+// returned connector creates. It is what RunnerFactoryWithCommonInputSettings
+// does for Filebeat, for runtimes that create v2 inputs directly.
+func WithCommonInputSettings(
+	beatInfo beat.Info,
+	pipeline beat.PipelineConnector,
+	cfg *conf.C,
+) (beat.PipelineConnector, error) {
+	return withClientConfig(beatInfo, pipeline, cfg)
+}
+
 // withClientConfig reads common Beat input instance configurations from the
 // configuration object and ensure that the settings are applied to each client.
 func withClientConfig(

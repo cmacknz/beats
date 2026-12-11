@@ -110,6 +110,15 @@ func (b *baseStore) Each(fn func(string, backend.ValueDecoder) (bool, error)) er
 		return nil
 	}
 
+	// Each reads with _search, which only sees refreshed documents. A
+	// cursor written by the previous holder of the input a moment ago would
+	// be missed, and the input would start over. Refresh the index first.
+	// It is named exactly, so it is refreshed even though the agentless
+	// template makes it hidden (a wildcard refresh would skip it).
+	if status, _, err := b.cli.Request("POST", "/"+b.index+"/_refresh", "", nil, nil); err != nil && status != http.StatusNotFound {
+		return fmt.Errorf("refresh %s: %w", b.index, err)
+	}
+
 	status, result, err := b.cli.SearchURIWithBody(b.index, "", nil, map[string]any{
 		"query": map[string]any{
 			"match_all": map[string]any{},
