@@ -152,6 +152,7 @@ func (inp *managedInput) Run(
 				Cancelation:     ctx.Cancelation,
 				MetricsRegistry: reg,
 				Logger:          log,
+				Bounded:         ctx.Bounded,
 			}
 			inpCtx = inpCtx.WithStatusReporter(ctx)
 

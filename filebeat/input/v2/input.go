@@ -114,6 +114,11 @@ type Context struct {
 	// MetricsRegistry is the registry collecting metrics for the input using
 	// this context.
 	MetricsRegistry *monitoring.Registry
+
+	// Bounded, when set, asks the input for one bounded run instead of
+	// running on its own schedule. See BoundedRun. It is nil under
+	// standalone Filebeat and Beats receivers.
+	Bounded *BoundedRun
 }
 
 // UpdateStatus Updates the status of this unit. This method is safe to use
