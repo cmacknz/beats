@@ -29,10 +29,20 @@ func Plugin(logger *logp.Logger, store statestore.States, p *paths.Path) v2.Plug
 	}
 }
 
+// PluginV2 is Plugin with the V2 implementation whatever the
+// features.aws_s3_v2 flag says. Hosts that run inputs as bounded jobs use it:
+// only V2 collects through v2.Context.Schedule.
+func PluginV2(logger *logp.Logger, store statestore.States, p *paths.Path) v2.Plugin {
+	plugin := Plugin(logger, store, p)
+	plugin.Manager = &s3InputManager{store: store, logger: logger, path: p, forceV2: true}
+	return plugin
+}
+
 type s3InputManager struct {
-	store  statestore.States
-	logger *logp.Logger
-	path   *paths.Path
+	store   statestore.States
+	logger  *logp.Logger
+	path    *paths.Path
+	forceV2 bool
 }
 
 func (im *s3InputManager) Close() {}
@@ -43,7 +53,7 @@ func (im *s3InputManager) Create(cfg *conf.C) (v2.Input, error) {
 		return nil, err
 	}
 
-	if features.AwsS3V2() {
+	if im.forceV2 || features.AwsS3V2() {
 		return newInputV2(config, im.store, im.path, im.logger)
 	}
 

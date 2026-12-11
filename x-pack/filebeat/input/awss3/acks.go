@@ -5,6 +5,9 @@
 package awss3
 
 import (
+	"context"
+	"sync"
+
 	"github.com/zyedidia/generic/queue"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
@@ -102,5 +105,42 @@ func (ah *awsACKHandler) run() {
 		if ah.pending.Empty() && ah.pendingChan == nil {
 			return
 		}
+	}
+}
+
+// finalizers tracks ACK callbacks that were registered and have not finished
+// yet: the SQS message deletes and the S3 object state writes that make the
+// input's progress durable. A bounded run waits for them before it returns,
+// so "done" means every message it took is deleted and every object it read
+// is recorded. Standalone runs end only on cancellation and do not wait.
+type finalizers struct{ wg sync.WaitGroup }
+
+// track wraps an ACK callback so wait covers it. Call it before the callback
+// is handed to the ACK handler.
+func (f *finalizers) track(fn func()) func() {
+	f.wg.Add(1)
+	return func() {
+		defer f.wg.Done()
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// wait blocks until every tracked callback finished or ctx ends. It returns
+// at once if ctx has already ended: a cancelled input does not wait for ACKs
+// that may never come.
+func (f *finalizers) wait(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		f.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }

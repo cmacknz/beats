@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	v2 "github.com/elastic/beats/v7/filebeat/input/v2"
 	"github.com/elastic/beats/v7/libbeat/management/status"
 	"github.com/elastic/beats/v7/pkg/logp/logptest"
 	"github.com/elastic/beats/v7/pkg/monitoring"
@@ -66,7 +67,7 @@ func TestPollingDiscoveryV2_listObjects(t *testing.T) {
 	})
 
 	workChan := make(chan state, 10)
-	ids, numListed, ok := p.listObjects(t.Context(), workChan)
+	ids, numListed, ok, _ := p.listObjects(t.Context(), v2.Unlimited, workChan)
 
 	assert.True(t, ok, "listing should succeed")
 	assert.Equal(t, 2, numListed)
@@ -125,7 +126,7 @@ func TestPollingDiscoveryV2_listObjects_skips_processed(t *testing.T) {
 	})
 
 	workChan := make(chan state, 10)
-	ids, _, ok := p.listObjects(t.Context(), workChan)
+	ids, _, ok, _ := p.listObjects(t.Context(), v2.Unlimited, workChan)
 
 	assert.True(t, ok)
 	// Both IDs are tracked for cleanup, but only file2 is sent to work channel.
@@ -165,7 +166,7 @@ func TestPollingDiscoveryV2_listObjects_BacksOffAfterPagingError(t *testing.T) {
 		FilterProvider: newFilterProvider(&config{}),
 	})
 
-	_, _, ok := p.listObjects(t.Context(), make(chan state))
+	_, _, ok, _ := p.listObjects(t.Context(), v2.Unlimited, make(chan state))
 
 	assert.True(t, ok, "listing should recover from a single paging error")
 	require.Len(t, fakePager.nextPageCalls, 2, "the failed page should be retried once")
@@ -231,7 +232,7 @@ func TestPollingDiscoveryV2_worker_DownloadErrorBackoff(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				p.worker(ctx, newFakePipeline(), work, cancel)
+				p.worker(ctx, newFakePipeline(), work, cancel, &finalizers{})
 			}()
 
 			assertWorkerBackoff(t, tc.wantBackoff, &getter.calls)

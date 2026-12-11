@@ -111,6 +111,7 @@ func (r *Runtime) runInput(ctx context.Context, job core.Job, env core.Env) (cor
 		Outcome:      outcome(res.Outcome),
 		Reason:       res.Reason,
 		NextRunAfter: res.NextRunAfter,
+		Err:          res.Err,
 	}, finished, runErr
 }
 

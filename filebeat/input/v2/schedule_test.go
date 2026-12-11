@@ -59,19 +59,37 @@ func TestOnceRunsOneCycleOnBudget(t *testing.T) {
 	assert.Equal(t, OutcomeMore, res.Outcome)
 }
 
+var errReceive = errors.New("receive failed")
+
+func TestDefaultScheduleAfterEndKeepsGoingOnCycleErr(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var cycles int
+	err := Context{}.SchedulePaced(ctx, Pace{Interval: time.Millisecond, AfterEnd: true}, func(context.Context, Budget) (RunResult, error) {
+		cycles++
+		if cycles == 3 {
+			cancel()
+		}
+		return RunResult{Outcome: OutcomeExhausted, Err: errReceive}, nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 3, cycles)
+}
+
 func TestOnceMergesSources(t *testing.T) {
 	once := NewOnce(time.Time{})
 	run := func(r RunResult) {
-		require.NoError(t, once.Run(context.Background(), 0, func(context.Context, Budget) (RunResult, error) { return r, nil }))
+		require.NoError(t, once.Run(context.Background(), Pace{}, func(context.Context, Budget) (RunResult, error) { return r, nil }))
 	}
 	run(RunResult{Outcome: OutcomeExhausted})
 	run(RunResult{Outcome: OutcomeMore, Reason: "rate limited", NextRunAfter: time.Minute})
-	run(RunResult{Outcome: OutcomeExhausted, NextRunAfter: time.Second})
+	run(RunResult{Outcome: OutcomeExhausted, NextRunAfter: time.Second, Err: errReceive})
+	run(RunResult{Outcome: OutcomeExhausted, Err: errors.New("later")})
 	res, _ := once.Result()
-	assert.Equal(t, RunResult{Outcome: OutcomeMore, Reason: "rate limited", NextRunAfter: time.Second}, res)
+	assert.Equal(t, RunResult{Outcome: OutcomeMore, Reason: "rate limited", NextRunAfter: time.Second, Err: errReceive}, res)
 
 	failed := NewOnce(time.Time{})
-	err := failed.Run(context.Background(), 0, func(context.Context, Budget) (RunResult, error) { return RunResult{}, errors.New("boom") })
+	err := failed.Run(context.Background(), Pace{}, func(context.Context, Budget) (RunResult, error) { return RunResult{}, errors.New("boom") })
 	require.Error(t, err)
 	_, ok := failed.Result()
 	assert.False(t, ok)

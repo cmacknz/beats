@@ -17,7 +17,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
+	v2 "github.com/elastic/beats/v7/filebeat/input/v2"
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/management/status"
 	"github.com/elastic/beats/v7/pkg/logp"
 )
 
@@ -149,6 +151,17 @@ func (r sqsResultV2) Done() {
 	}
 
 	procErr := r.err
+	if errors.Is(procErr, context.Canceled) {
+		// The input stopped while processing the message: that says
+		// nothing about the message, so it must not count towards
+		// max_receive_count. Make it visible again now instead of after
+		// the visibility timeout, so whoever runs next takes it over.
+		if err := d.sqs.ChangeMessageVisibility(context.Background(), r.msg, 0); err != nil {
+			d.log.Warnw("Failed to return SQS message after stop; it returns after the visibility timeout.", "error", err)
+		}
+		d.metrics.sqsMessagesReturnedTotal.Inc()
+		return
+	}
 	if d.maxReceiveCount > 0 && r.receiveCount >= d.maxReceiveCount {
 		procErr = nonRetryableErrorWrap(fmt.Errorf(
 			"sqs ApproximateReceiveCount <%v> exceeds threshold %v: %w",
@@ -284,6 +297,45 @@ func (d *sqsDiscoveryV2) filterRecords(records []s3EventV2) ([]s3EventV2, error)
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+// ReceiveUntilIdle is one cycle of the SQS receive loop. It receives
+// messages and hands each to handle until:
+//   - a receive comes back empty: the queue is idle (exhausted);
+//   - the budget is spent, checked after each batch is handed out, so every
+//     message received is handled and every cycle takes at least one batch
+//     however small its budget (more);
+//   - a receive fails: the cycle ends with the error in the result, and the
+//     scheduler retries after its delay, as the loop always did.
+//
+// It returns ctx's error when ctx ends.
+func (d *sqsDiscoveryV2) ReceiveUntilIdle(ctx context.Context, budget v2.Budget, maxMessages int, handle func(context.Context, types.Message)) (v2.RunResult, error) {
+	for {
+		msgs, err := d.sqs.ReceiveMessage(ctx, maxMessages)
+		if ctx.Err() != nil {
+			return v2.RunResult{}, ctx.Err()
+		}
+		if err != nil {
+			d.health.UpdateStatus(status.Degraded, fmt.Sprintf("Retryable SQS fetching error for queue '%s': %s", d.queueURL, err.Error()))
+			d.log.Warnw("SQS ReceiveMessage returned an error. Will retry after a short delay.", "error", err)
+			return v2.RunResult{Outcome: v2.OutcomeMore, Reason: "sqs receive failed", Err: err}, nil
+		}
+		d.health.UpdateStatus(status.Running, "Input is running")
+		d.log.Debugf("Received %v SQS messages.", len(msgs))
+		d.metrics.sqsMessagesReceivedTotal.Add(uint64(len(msgs)))
+		if len(msgs) == 0 {
+			return v2.RunResult{Outcome: v2.OutcomeExhausted, Reason: "queue empty"}, nil
+		}
+		for _, msg := range msgs {
+			if ctx.Err() != nil {
+				return v2.RunResult{}, ctx.Err()
+			}
+			handle(ctx, msg)
+		}
+		if budget.Spent() {
+			return v2.RunResult{Outcome: v2.OutcomeMore, Reason: "budget spent"}, nil
+		}
+	}
 }
 
 // ReceiveLoop is the main SQS receive loop. It blocks until ctx is cancelled.

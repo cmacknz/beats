@@ -104,6 +104,9 @@ func (b *baseStore) Has(key string) (bool, error) {
 	return true, nil
 }
 
+// eachPageSize is how many entries Each reads per request.
+const eachPageSize = 1000
+
 func (b *baseStore) Each(fn func(string, backend.ValueDecoder) (bool, error)) error {
 	// Do nothing for now if the store was not initialized
 	if b == nil {
@@ -119,46 +122,77 @@ func (b *baseStore) Each(fn func(string, backend.ValueDecoder) (bool, error)) er
 		return fmt.Errorf("refresh %s: %w", b.index, err)
 	}
 
-	status, result, err := b.cli.SearchURIWithBody(b.index, "", nil, map[string]any{
-		"query": map[string]any{
-			"match_all": map[string]any{},
-		},
-		"size": 1000, // TODO: we might have to do scroll if there are more than 1000 keys
-	})
-
-	if err != nil && status != http.StatusNotFound {
-		return err
+	// Inputs such as aws-s3 keep one entry per object, so there can be many
+	// more than one page. Read every page from one point in time, so each
+	// key is seen exactly once even while entries are written.
+	status, data, err := b.cli.Request("POST", "/"+b.index+"/_pit", "", map[string]string{"keep_alive": "1m"}, nil)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return nil
+		}
+		return fmt.Errorf("open point in time on %s: %w", b.index, err)
 	}
-
-	if result == nil || len(result.Hits.Hits) == 0 {
-		return nil
+	var pit struct {
+		ID string `json:"id"`
 	}
-
-	for _, hit := range result.Hits.Hits {
-		var sres searchResult
-		err = json.Unmarshal(hit, &sres)
-		if err != nil {
-			return err
-		}
-
-		var e entry
-		err = json.Unmarshal(sres.Source.Value, &e.value)
-		if err != nil {
-			return err
-		}
-
-		key, err := url.QueryUnescape(sres.ID)
-		if err != nil {
-			return err
-		}
-
-		cont, err := fn(key, e)
-		if !cont || err != nil {
-			return err
-		}
+	if err := json.Unmarshal(data, &pit); err != nil {
+		return fmt.Errorf("open point in time on %s: %w", b.index, err)
 	}
+	defer func() {
+		_, _, _ = b.cli.Request("DELETE", "/_pit", "", nil, map[string]any{"id": pit.ID})
+	}()
 
-	return nil
+	var after []any
+	for {
+		body := map[string]any{
+			"size":  eachPageSize,
+			"query": map[string]any{"match_all": map[string]any{}},
+			"pit":   map[string]any{"id": pit.ID, "keep_alive": "1m"},
+			"sort":  []any{map[string]any{"_shard_doc": "asc"}},
+		}
+		if after != nil {
+			body["search_after"] = after
+		}
+		_, data, err := b.cli.Request("POST", "/_search", "", nil, body)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", b.index, err)
+		}
+		var page struct {
+			PitID string `json:"pit_id"`
+			Hits  struct {
+				Hits []struct {
+					searchResult
+					Sort []any `json:"sort"`
+				} `json:"hits"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return err
+		}
+		if page.PitID != "" {
+			pit.ID = page.PitID
+		}
+
+		for _, hit := range page.Hits.Hits {
+			var e entry
+			if err := json.Unmarshal(hit.Source.Value, &e.value); err != nil {
+				return err
+			}
+			key, err := url.QueryUnescape(hit.ID)
+			if err != nil {
+				return err
+			}
+			cont, err := fn(key, e)
+			if !cont || err != nil {
+				return err
+			}
+		}
+
+		if len(page.Hits.Hits) < eachPageSize {
+			return nil
+		}
+		after = page.Hits.Hits[len(page.Hits.Hits)-1].Sort
+	}
 }
 
 func (b *baseStore) Set(key string, value any) error {

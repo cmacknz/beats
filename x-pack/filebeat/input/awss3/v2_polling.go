@@ -14,11 +14,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 
+	v2 "github.com/elastic/beats/v7/filebeat/input/v2"
 	"github.com/elastic/beats/v7/libbeat/beat"
 	"github.com/elastic/beats/v7/libbeat/common/backoff"
 	"github.com/elastic/beats/v7/libbeat/management/status"
 	"github.com/elastic/beats/v7/pkg/logp"
-	"github.com/elastic/go-concert/timed"
 )
 
 // pollingDiscoveryV2 implements the S3 polling discovery loop for the V2 input.
@@ -84,20 +84,28 @@ func newPollingDiscoveryV2(cfg pollingDiscoveryV2Config) *pollingDiscoveryV2 {
 	}
 }
 
-// Run executes the poll loop until ctx is cancelled.
-func (p *pollingDiscoveryV2) Run(ctx context.Context, pipeline beat.Pipeline) {
-	p.status.UpdateStatus(status.Running, "Input is running")
-	for ctx.Err() == nil {
-		start := time.Now()
-		p.poll(ctx, pipeline)
-		elapsed := time.Since(start)
-		p.metrics.s3PollingRunTime.Update(elapsed.Nanoseconds())
-		p.metrics.s3PollingRunTimeTotal.Add(uint64(elapsed.Nanoseconds())) //nolint:gosec // elapsed is non-negative
-		_ = timed.Wait(ctx, p.listInterval)
+// errListingFailed ends a poll whose listing hit the circuit breaker.
+var errListingFailed = errors.New("S3 listing failed")
+
+// Cycle is one poll: list the bucket, process every object not yet
+// processed, and clean up the state of objects no longer listed. The
+// scheduler decides when polls run. A spent budget stops the listing at an
+// object boundary: objects already handed out are processed, the rest wait
+// for the next poll. Object states are saved by ACK callbacks tracked in
+// fin. It returns ctx's error when ctx ends.
+func (p *pollingDiscoveryV2) Cycle(ctx context.Context, budget v2.Budget, pipeline beat.Pipeline, fin *finalizers) (v2.RunResult, error) {
+	start := time.Now()
+	res := p.poll(ctx, budget, pipeline, fin)
+	elapsed := time.Since(start)
+	p.metrics.s3PollingRunTime.Update(elapsed.Nanoseconds())
+	p.metrics.s3PollingRunTimeTotal.Add(uint64(elapsed.Nanoseconds())) //nolint:gosec // elapsed is non-negative
+	if err := ctx.Err(); err != nil {
+		return v2.RunResult{}, err
 	}
+	return res, nil
 }
 
-func (p *pollingDiscoveryV2) poll(ctx context.Context, pipeline beat.Pipeline) {
+func (p *pollingDiscoveryV2) poll(ctx context.Context, budget v2.Budget, pipeline beat.Pipeline, fin *finalizers) v2.RunResult {
 	pollCtx, pollCancel := context.WithCancel(ctx)
 	defer pollCancel()
 
@@ -106,24 +114,30 @@ func (p *pollingDiscoveryV2) poll(ctx context.Context, pipeline beat.Pipeline) {
 
 	for range p.numWorkers {
 		wg.Go(func() {
-			p.worker(pollCtx, pipeline, workChan, pollCancel)
+			p.worker(pollCtx, pipeline, workChan, pollCancel, fin)
 		})
 	}
 
-	ids, _, ok := p.listObjects(pollCtx, workChan)
+	ids, _, ok, spent := p.listObjects(pollCtx, budget, workChan)
 	wg.Wait()
 
+	if spent {
+		// The listing is incomplete, so it cannot tell which states are
+		// stale.
+		return v2.RunResult{Outcome: v2.OutcomeMore, Reason: "budget spent"}
+	}
 	if !ok {
 		p.log.Warn("skipping state cleanup: listing ended with errors")
-		return
+		return v2.RunResult{Outcome: v2.OutcomeMore, Reason: "listing failed", Err: errListingFailed}
 	}
 	if err := p.registry.CleanUp(ids); err != nil {
 		p.log.Errorf("state cleanup failed: %v", err)
 		p.status.UpdateStatus(status.Degraded, fmt.Sprintf("State cleanup failure: %s", err))
 	}
+	return v2.RunResult{Outcome: v2.OutcomeExhausted}
 }
 
-func (p *pollingDiscoveryV2) worker(ctx context.Context, pipeline beat.Pipeline, work <-chan state, cancel context.CancelFunc) {
+func (p *pollingDiscoveryV2) worker(ctx context.Context, pipeline beat.Pipeline, work <-chan state, cancel context.CancelFunc, fin *finalizers) {
 	acks := newAWSACKHandler()
 	client, err := createPipelineClient(pipeline, acks)
 	if err != nil {
@@ -153,7 +167,10 @@ func (p *pollingDiscoveryV2) worker(ctx context.Context, pipeline beat.Pipeline,
 		_ = n
 		p.metrics.s3EventsPerObject.Update(int64(publishCount))
 
-		if errors.Is(procErr, errS3DownloadFailed) {
+		if errors.Is(procErr, errS3DownloadFailed) || (procErr != nil && ctx.Err() != nil) {
+			// A download failure, or the input stopped while reading the
+			// object: neither says anything about the object, so it is not
+			// recorded and the next poll reads it again.
 			p.status.UpdateStatus(status.Degraded, fmt.Sprintf("S3 download failure: %s/%s: %s", st.Bucket, st.Key, procErr))
 			if err := p.registry.UnmarkObjectInFlight(st.Key); err != nil {
 				p.log.Errorf("failed to unmark object in-flight: %v", err)
@@ -173,7 +190,7 @@ func (p *pollingDiscoveryV2) worker(ctx context.Context, pipeline beat.Pipeline,
 			st.Stored = true
 		}
 
-		acks.Add(publishCount, func() {
+		acks.Add(publishCount, fin.track(func() {
 			if err := p.registry.AddState(st); err != nil {
 				p.log.Errorf("saving object state: %v", err)
 				p.status.UpdateStatus(status.Degraded, fmt.Sprintf("State save failure: %s", err))
@@ -187,20 +204,22 @@ func (p *pollingDiscoveryV2) worker(ctx context.Context, pipeline beat.Pipeline,
 					p.status.UpdateStatus(status.Degraded, fmt.Sprintf("S3 finalization failed: %s", err))
 				}
 			}
-		})
+		}))
 	}
 }
 
 // listObjects paginates ListObjectsV2 and sends unprocessed objects to workChan.
-// Returns tracked state IDs for cleanup and whether listing completed without
-// hitting the circuit breaker.
-func (p *pollingDiscoveryV2) listObjects(ctx context.Context, workChan chan<- state) (ids []string, numListed int, ok bool) {
+// Returns tracked state IDs for cleanup, whether listing completed without
+// hitting the circuit breaker, and whether it stopped early because the
+// budget was spent.
+func (p *pollingDiscoveryV2) listObjects(ctx context.Context, budget v2.Budget, workChan chan<- state) (ids []string, numListed int, ok, spent bool) {
 	defer close(workChan)
 
 	isStateValid := p.filterProvider.getApplierFunc()
 	errorBackoff := backoff.NewEqualJitterBackoff(errorBackoffInit, errorBackoffMax)
 	circuitBreaker := 0
 
+	dispatched := 0
 	startAfterKey := p.registry.GetStartAfterKey()
 	paginator := p.s3.ListObjectsPaginator(p.bucketName, p.listPrefix, startAfterKey)
 
@@ -213,7 +232,7 @@ func (p *pollingDiscoveryV2) listObjects(ctx context.Context, workChan chan<- st
 				circuitBreaker++
 				if circuitBreaker >= readerLoopMaxCircuitBreaker {
 					p.log.Warnf("%d consecutive pagination errors, breaking circuit.", circuitBreaker)
-					return nil, numListed, false
+					return nil, numListed, false, false
 				}
 			}
 			errorBackoff.Wait(ctx)
@@ -242,18 +261,25 @@ func (p *pollingDiscoveryV2) listObjects(ctx context.Context, workChan chan<- st
 			if p.registry.IsProcessed(id) {
 				continue
 			}
+			// Safe point: every object handed out so far is processed and
+			// its state saved before the run ends. Every poll hands out at
+			// least one object however small its budget.
+			if dispatched > 0 && budget.Spent() {
+				return ids, numListed, false, true
+			}
 
 			select {
 			case workChan <- st:
+				dispatched++
 				p.metrics.s3ObjectsProcessedTotal.Inc()
 			case <-ctx.Done():
-				return ids, numListed, false
+				return ids, numListed, false, false
 			}
 		}
 	}
 
 	p.metrics.s3ObjectsListedPerRun.Update(int64(numListed))
-	return ids, numListed, true
+	return ids, numListed, true, false
 }
 
 func (p *pollingDiscoveryV2) stateToEvent(st state) s3EventV2 {

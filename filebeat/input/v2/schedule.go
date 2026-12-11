@@ -62,6 +62,12 @@ type RunResult struct {
 	// NextRunAfter is an optional hint for the scheduler, for example a rate
 	// limit reset the input knows about. Zero means no hint.
 	NextRunAfter time.Duration
+	// Err ends a cycle early on an error the input recovers from by itself,
+	// such as a failed receive or listing it has already reported through
+	// its status. Unlike an error returned from the cycle, it does not stop
+	// the input: the default scheduler carries on with the next cycle, and
+	// a runtime reports the run as failed and schedules a retry.
+	Err error
 }
 
 // Budget bounds one cycle. An input checks it at its safe points: points
@@ -80,28 +86,45 @@ type Budget interface {
 // nothing more to collect or its budget is spent, and says which.
 type Cycle func(ctx context.Context, budget Budget) (RunResult, error)
 
+// Pace is how often an input wants its cycles to run.
+type Pace struct {
+	// Interval between cycles.
+	Interval time.Duration
+	// AfterEnd measures Interval from the end of the previous cycle
+	// (timed.Wait) instead of from its start (timed.Periodic).
+	AfterEnd bool
+}
+
 // Scheduler runs an input's cycles. The input owns its setup and its state
 // between cycles; the scheduler owns when cycles run. Inputs never ask
 // which scheduler they run under.
 type Scheduler interface {
 	// Run runs cycle until the schedule ends, ctx is cancelled or cycle
-	// returns an error. interval is the input's configured interval.
-	Run(ctx context.Context, interval time.Duration, cycle Cycle) error
+	// returns an error. pace is the input's configured pace.
+	Run(ctx context.Context, pace Pace, cycle Cycle) error
 }
 
 // Periodic is the default Scheduler, used by standalone Filebeat and Beats
-// receivers: it runs a cycle now and then on every interval until ctx is
+// receivers: it runs a cycle now and then at the input's pace until ctx is
 // cancelled, with no budget. It ignores the cycle's result, as inputs did
 // before cycles reported one.
 var Periodic Scheduler = periodic{}
 
 type periodic struct{}
 
-func (periodic) Run(ctx context.Context, interval time.Duration, cycle Cycle) error {
+func (periodic) Run(ctx context.Context, pace Pace, cycle Cycle) error {
 	if _, err := cycle(ctx, Unlimited); err != nil {
 		return err
 	}
-	return timed.Periodic(ctx, interval, func() error {
+	if pace.AfterEnd {
+		for timed.Wait(ctx, pace.Interval) == nil {
+			if _, err := cycle(ctx, Unlimited); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	return timed.Periodic(ctx, pace.Interval, func() error {
 		_, err := cycle(ctx, Unlimited)
 		return err
 	})
@@ -137,7 +160,7 @@ func NewOnce(deadline time.Time) *Once {
 	return &Once{deadline: deadline, now: time.Now}
 }
 
-func (o *Once) Run(ctx context.Context, _ time.Duration, cycle Cycle) error {
+func (o *Once) Run(ctx context.Context, _ Pace, cycle Cycle) error {
 	res, err := cycle(ctx, o)
 	if err != nil {
 		return err
@@ -158,7 +181,7 @@ func (o *Once) Remaining() time.Duration {
 }
 
 // record merges a cycle's result: OutcomeMore wins over OutcomeExhausted,
-// and the shortest non-zero NextRunAfter is kept.
+// the shortest non-zero NextRunAfter is kept, and so is the first Err.
 func (o *Once) record(r RunResult) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -172,6 +195,9 @@ func (o *Once) record(r RunResult) {
 	}
 	if r.NextRunAfter > 0 && (o.result.NextRunAfter == 0 || r.NextRunAfter < o.result.NextRunAfter) {
 		o.result.NextRunAfter = r.NextRunAfter
+	}
+	if o.result.Err == nil {
+		o.result.Err = r.Err
 	}
 }
 

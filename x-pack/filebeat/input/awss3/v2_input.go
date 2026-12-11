@@ -6,6 +6,7 @@ package awss3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -156,26 +157,40 @@ func (in *inputV2) runSQS(ctx context.Context, log *logp.Logger, awsCfg awssdk.C
 	// throttling happens at the publish layer via publishWithBackpressure.
 	sem := make(chan struct{}, in.config.NumberOfWorkers)
 	var wg sync.WaitGroup
+	var fin finalizers
 
-	disc.ReceiveLoop(ctx, in.config.NumberOfWorkers, func(msgCtx context.Context, msg types.Message) {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		wg.Add(1)
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			in.processSQSMessage(msgCtx, disc, co, msg, pipeline, metrics)
-		}()
+	// The scheduler decides how long to receive. By default it is forever:
+	// each cycle receives until the queue is idle, and the next starts
+	// sqsRetryDelay after it ended, as the receive loop always did. A job
+	// runtime runs one cycle on a budget. Messages being processed carry
+	// on across cycles; only receiving stops.
+	err = inputCtx.SchedulePaced(ctx, v2.Pace{Interval: sqsRetryDelay, AfterEnd: true}, func(ctx context.Context, budget v2.Budget) (v2.RunResult, error) {
+		return disc.ReceiveUntilIdle(ctx, budget, in.config.NumberOfWorkers, func(msgCtx context.Context, msg types.Message) {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				in.processSQSMessage(msgCtx, disc, co, msg, pipeline, metrics, &fin)
+			}()
+		})
 	})
 
 	wg.Wait()
+	// The schedule ended without a cancellation: wait until every message
+	// taken was deleted (or returned) after its events were ACKed.
+	fin.wait(ctx)
 	health.UpdateStatus(status.Stopped, "Input execution ended")
-	return nil
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
-func (in *inputV2) processSQSMessage(ctx context.Context, disc *sqsDiscoveryV2, co *concurrencyObserver, msg types.Message, pipeline beat.Pipeline, metrics *inputMetrics) {
+func (in *inputV2) processSQSMessage(ctx context.Context, disc *sqsDiscoveryV2, co *concurrencyObserver, msg types.Message, pipeline beat.Pipeline, metrics *inputMetrics, fin *finalizers) {
 	id := metrics.beginSQSWorker()
 	defer metrics.endSQSWorker(id)
 
@@ -202,7 +217,7 @@ func (in *inputV2) processSQSMessage(ctx context.Context, disc *sqsDiscoveryV2, 
 	if publishCount == 0 {
 		result.Done()
 	} else {
-		acks.Add(publishCount, result.Done)
+		acks.Add(publishCount, fin.track(result.Done))
 	}
 }
 
@@ -282,8 +297,20 @@ func (in *inputV2) runPolling(ctx context.Context, log *logp.Logger, st status.S
 	})
 
 	st.UpdateStatus(status.Running, "Input is running")
-	poller.Run(ctx, pipeline)
-	return nil
+	var fin finalizers
+	// By default the scheduler polls forever, list_interval after each poll
+	// ended, as the poll loop always did. A job runtime runs one poll on a
+	// budget.
+	err = inputCtx.SchedulePaced(ctx, v2.Pace{Interval: in.config.BucketListInterval, AfterEnd: true}, func(ctx context.Context, budget v2.Budget) (v2.RunResult, error) {
+		return poller.Cycle(ctx, budget, pipeline, &fin)
+	})
+	// The schedule ended without a cancellation: wait until the state of
+	// every object read was saved after its events were ACKed.
+	fin.wait(ctx)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 func (in *inputV2) resolveSQSRegion(awsCfg awssdk.Config) string {

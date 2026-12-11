@@ -128,11 +128,17 @@ type Context struct {
 // interval call it in place of their own loop, so they never need to know
 // how they are run.
 func (c Context) Schedule(ctx context.Context, interval time.Duration, cycle Cycle) error {
+	return c.SchedulePaced(ctx, Pace{Interval: interval}, cycle)
+}
+
+// SchedulePaced is Schedule with a Pace, for inputs that wait their
+// interval after a cycle ends rather than from when it started.
+func (c Context) SchedulePaced(ctx context.Context, pace Pace, cycle Cycle) error {
 	s := c.Scheduler
 	if s == nil {
 		s = Periodic
 	}
-	return s.Run(ctx, interval, cycle)
+	return s.Run(ctx, pace, cycle)
 }
 
 // UpdateStatus Updates the status of this unit. This method is safe to use

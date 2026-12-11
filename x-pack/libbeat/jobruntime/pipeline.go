@@ -137,6 +137,19 @@ func (p *pipeline) drain(ctx context.Context) (drained bool, err error) {
 	return drained, p.failErr
 }
 
+// forget drops a client whose send loop ended. Inputs such as aws-s3 open a
+// client per SQS message, so a long run would otherwise keep every one.
+func (p *pipeline) forget(c *client) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, have := range p.clients {
+		if have == c {
+			p.clients = append(p.clients[:i], p.clients[i+1:]...)
+			return
+		}
+	}
+}
+
 func (p *pipeline) snapshot() pipelineStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -229,6 +242,7 @@ func (c *client) closeForDrain() { _ = c.Close() }
 
 func (c *client) sendLoop() {
 	defer close(c.done)
+	defer c.p.forget(c)
 	defer func() {
 		if c.listener != nil {
 			c.listener.ClientClosed()

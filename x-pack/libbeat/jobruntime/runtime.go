@@ -127,6 +127,9 @@ type Result struct {
 	Outcome      Outcome
 	Reason       string
 	NextRunAfter time.Duration
+	// Err is an error the input recovered from by ending the run early,
+	// such as a failed receive. The run fails and is retried.
+	Err error
 }
 
 // Env is what the runtime gives an adapter for one run.
@@ -334,6 +337,8 @@ func (r *Runtime) run(ctx context.Context, job Job, input Input) (rep Report) {
 		rep.Err = fmt.Errorf("cursor not persisted: %w", obs.writeErr)
 	case runErr != nil:
 		rep.Err = runErr
+	case res.Err != nil:
+		rep.Err = res.Err
 	case !finished && !cancelled:
 		rep.Err = errors.New("input returned without finishing its bounded run")
 	}

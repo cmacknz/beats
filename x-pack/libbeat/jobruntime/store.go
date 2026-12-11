@@ -149,20 +149,24 @@ func (s *observedStore) Remove(key string) error {
 	return s.inner.Remove(key)
 }
 
-// Each is how input-cursor loads the stored cursors when it opens the store.
+// Each is how inputs load their stored state when they open the store:
+// input-cursor's cursors, aws-s3's object states. Any entry means the run
+// resumes from a checkpoint; input-cursor entries also say when it was
+// written.
 func (s *observedStore) Each(fn func(string, backend.ValueDecoder) (bool, error)) error {
 	s.js.mu.Lock()
 	defer s.js.mu.Unlock()
 	return s.inner.Each(func(key string, dec backend.ValueDecoder) (bool, error) {
+		s.js.obs.found = true
 		var st struct {
 			Updated time.Time `struct:"updated"`
 			Cursor  any       `struct:"cursor"`
 		}
-		if err := dec.Decode(&st); err == nil && st.Cursor != nil {
-			s.js.obs.found = true
-			if st.Updated.After(s.js.obs.foundUpdated) {
-				s.js.obs.foundUpdated = st.Updated
-			}
+		// typeconv reports fields it cannot place (aws-s3 states have no
+		// cursor) as an error after filling the rest; only updated matters.
+		_ = dec.Decode(&st)
+		if st.Updated.After(s.js.obs.foundUpdated) {
+			s.js.obs.foundUpdated = st.Updated
 		}
 		return fn(key, dec)
 	})

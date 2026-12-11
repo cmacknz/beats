@@ -30,6 +30,8 @@ import (
 	conf "github.com/elastic/beats/v7/pkg/config"
 	"github.com/elastic/beats/v7/pkg/logp"
 	"github.com/elastic/beats/v7/pkg/logp/logptest"
+	"github.com/elastic/beats/v7/pkg/paths"
+	"github.com/elastic/beats/v7/x-pack/filebeat/input/awss3"
 	"github.com/elastic/beats/v7/x-pack/filebeat/input/cel"
 	core "github.com/elastic/beats/v7/x-pack/libbeat/jobruntime"
 )
@@ -152,6 +154,9 @@ type env struct {
 
 var testPlugins = map[string]PluginFactory{
 	"cel": func(log *logp.Logger, store statestore.States) v2.Plugin { return cel.Plugin(log, store) },
+	"aws-s3": func(log *logp.Logger, store statestore.States) v2.Plugin {
+		return awss3.PluginV2(log, store, paths.New())
+	},
 }
 
 func newEnv(t *testing.T) *env {
