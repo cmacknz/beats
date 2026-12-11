@@ -60,7 +60,6 @@ import (
 	"github.com/elastic/beats/v7/x-pack/filebeat/input/internal/httpmon"
 	"github.com/elastic/beats/v7/x-pack/filebeat/otel"
 	"github.com/elastic/beats/v7/x-pack/libbeat/common/aws"
-	"github.com/elastic/go-concert/timed"
 	"github.com/elastic/mito/lib"
 )
 
@@ -337,16 +336,11 @@ func (i input) run(env v2.Context, src *source, cursor map[string]any, pub input
 		goodURL:    goodURL,
 	}
 
-	if env.Bounded != nil {
-		// The runtime schedules this input: do one cycle and report how it
-		// ended instead of waiting for the next interval.
-		err = s.runCycle(ctx)
-		if err == nil {
-			env.Bounded.Finish(s.bounded)
-		}
-	} else {
-		err = periodically(ctx, cfg.Interval, s.runCycle)
-	}
+	err = env.Schedule(ctx, cfg.Interval, func(ctx context.Context, b v2.Budget) (v2.RunResult, error) {
+		s.budget = b
+		err := s.runCycle(ctx)
+		return s.result, err
+	})
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		log.Infof("input stopped because context was cancelled with: %v", err)
@@ -384,9 +378,10 @@ type runSession struct {
 	goodCursor map[string]any
 	goodURL    string
 
-	// bounded is the result of the last cycle, reported to env.Bounded
-	// when the input runs as a bounded run.
-	bounded v2.RunResult
+	// budget bounds the current cycle and result is how it ended; see
+	// v2.Scheduler.
+	budget v2.Budget
+	result v2.RunResult
 }
 
 var _ lib.Emitter = (*sessionEmitter)(nil)
@@ -458,14 +453,14 @@ func (s *runSession) runCycle(ctx context.Context) error {
 			s.log.Debugw("coverage", "details", s.cov.Details())
 		}()
 	}
-	s.bounded = v2.RunResult{Outcome: v2.OutcomeExhausted}
+	s.result = v2.RunResult{Outcome: v2.OutcomeExhausted}
 	for {
 		if wait := time.Until(waitUntil); wait > 0 {
-			if b := s.env.Bounded; b != nil && b.Deadline().Before(time.Now().Add(wait)) && !b.Deadline().IsZero() {
+			if wait > s.budget.Remaining() {
 				// The rate limit outlasts the budget. Stop here; everything
 				// published so far carries its cursor. The scheduler can
-				// start the next run when the limit resets.
-				s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "rate limited", NextRunAfter: wait}
+				// start the next cycle when the limit resets.
+				s.result = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "rate limited", NextRunAfter: wait}
 				return nil
 			}
 			if err := waitForRateLimit(runCtx, runSpan, s.tracer, wait); err != nil {
@@ -499,11 +494,11 @@ func (s *runSession) runCycle(ctx context.Context) error {
 			okSpans(runSpan)
 			return nil
 		}
-		// want_more is true: this is the safe point of a bounded run. The
-		// events of this execution were published with the cursor that
-		// the next execution starts from.
-		if b := s.env.Bounded; b != nil && b.Spent() {
-			s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "budget spent"}
+		// want_more is true: this is a safe point. The events of this
+		// execution were published with the cursor that the next execution
+		// starts from.
+		if s.budget.Spent() {
+			s.result = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "budget spent"}
 			return nil
 		}
 	nextTry:
@@ -512,7 +507,7 @@ func (s *runSession) runCycle(ctx context.Context) error {
 			msg := "reached maximum number of CEL executions"
 			runSpan.SetAttributes(attribute.Bool("cel.periodic.max_execution_limited", true))
 			runSpan.SetStatus(codes.Unset, msg)
-			s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "max_executions reached"}
+			s.result = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "max_executions reached"}
 			return nil
 		}
 	}
@@ -993,16 +988,6 @@ func okSpans(spans ...trace.Span) {
 	for _, sp := range spans {
 		sp.SetStatus(codes.Ok, "")
 	}
-}
-
-func periodically(ctx context.Context, each time.Duration, fn func(context.Context) error) error {
-	err := fn(ctx)
-	if err != nil {
-		return err
-	}
-	return timed.Periodic(ctx, each, func() error {
-		return fn(ctx)
-	})
 }
 
 // handleResponse checks the response status code and handles rate limit changes.

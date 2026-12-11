@@ -21,6 +21,7 @@ package v2
 
 import (
 	"context"
+	"time"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
 	"github.com/elastic/beats/v7/libbeat/management/status"
@@ -115,10 +116,23 @@ type Context struct {
 	// this context.
 	MetricsRegistry *monitoring.Registry
 
-	// Bounded, when set, asks the input for one bounded run instead of
-	// running on its own schedule. See BoundedRun. It is nil under
-	// standalone Filebeat and Beats receivers.
-	Bounded *BoundedRun
+	// Scheduler decides when the cycles an input passes to Schedule run.
+	// Nil, as under standalone Filebeat and Beats receivers, means the
+	// default: run now, then on every interval until cancelled. A runtime
+	// that schedules inputs itself, such as the managed integrations job
+	// runtime, sets one that runs a single cycle on a budget.
+	Scheduler Scheduler
+}
+
+// Schedule runs cycle on the context's Scheduler. Inputs that collect on an
+// interval call it in place of their own loop, so they never need to know
+// how they are run.
+func (c Context) Schedule(ctx context.Context, interval time.Duration, cycle Cycle) error {
+	s := c.Scheduler
+	if s == nil {
+		s = Periodic
+	}
+	return s.Run(ctx, interval, cycle)
 }
 
 // UpdateStatus Updates the status of this unit. This method is safe to use

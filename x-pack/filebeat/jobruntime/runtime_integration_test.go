@@ -31,6 +31,7 @@ import (
 	"github.com/elastic/beats/v7/pkg/logp"
 	"github.com/elastic/beats/v7/pkg/logp/logptest"
 	"github.com/elastic/beats/v7/x-pack/filebeat/input/cel"
+	core "github.com/elastic/beats/v7/x-pack/libbeat/jobruntime"
 )
 
 // These tests run CEL as bounded jobs against a paged HTTP API, with the
@@ -142,10 +143,15 @@ func (s *sink) messages() []string {
 
 type env struct {
 	t     *testing.T
-	store StoreSettings
+	store core.StoreSettings
+	info  beat.Info
 	rt    *Runtime
 	sink  *sink
 	log   *logp.Logger
+}
+
+var testPlugins = map[string]PluginFactory{
+	"cel": func(log *logp.Logger, store statestore.States) v2.Plugin { return cel.Plugin(log, store) },
 }
 
 func newEnv(t *testing.T) *env {
@@ -156,19 +162,14 @@ func newEnv(t *testing.T) *env {
 	}
 	log := logptest.NewTestingLogger(t, "")
 	s := &sink{}
-	rt, err := New(Settings{
-		Info: beat.Info{
-			Beat: "filebeat", IndexPrefix: "filebeat", Version: "9.4.0",
-			Name: "worker", Hostname: "worker", Logger: log,
-		},
-		Consumer: s.consumer(),
-		Plugins: map[string]PluginFactory{
-			"cel": func(log *logp.Logger, store statestore.States) v2.Plugin { return cel.Plugin(log, store) },
-		},
-	})
+	info := beat.Info{
+		Beat: "filebeat", IndexPrefix: "filebeat", Version: "9.4.0",
+		Name: "worker", Hostname: "worker", Logger: log,
+	}
+	rt, err := New(core.Settings{Info: info, Consumer: s.consumer()}, testPlugins)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
-	return &env{t: t, store: StoreSettings{URL: esURL, APIKey: apiKey(t, esURL)}, rt: rt, sink: s, log: log}
+	return &env{t: t, store: core.StoreSettings{URL: esURL, APIKey: apiKey(t, esURL)}, rt: rt, info: info, sink: s, log: log}
 }
 
 func apiKey(t *testing.T, esURL string) string {
@@ -190,7 +191,7 @@ func apiKey(t *testing.T, esURL string) string {
 	return id + ":" + key
 }
 
-func (e *env) job(id, url string, extra map[string]any) Job {
+func (e *env) job(id, url string, extra map[string]any) core.Job {
 	m := map[string]any{
 		"type":           "cel",
 		"interval":       "1m",
@@ -206,7 +207,7 @@ func (e *env) job(id, url string, extra map[string]any) Job {
 	for k, v := range extra {
 		m[k] = v
 	}
-	return Job{ID: id, AssignmentID: id + "-" + strconv.FormatInt(time.Now().UnixNano(), 36), Config: conf.MustNewConfigFrom(m), Store: e.store, DrainTimeout: 10 * time.Second}
+	return core.Job{ID: id, AssignmentID: id + "-" + strconv.FormatInt(time.Now().UnixNano(), 36), Config: conf.MustNewConfigFrom(m), Store: e.store, DrainTimeout: 10 * time.Second}
 }
 
 func uniqueID(t *testing.T) string {
@@ -237,11 +238,11 @@ func TestRunExhaustsAndResumes(t *testing.T) {
 	rep := e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
-	assert.Equal(t, v2.OutcomeExhausted, rep.Outcome)
+	assert.Equal(t, core.OutcomeExhausted, rep.Outcome)
 	assert.Equal(t, int64(23), rep.Published)
 	assert.Equal(t, int64(23), rep.Acked)
-	assert.Equal(t, OriginInitial, rep.Progress.Origin)
-	assert.Equal(t, PhaseLive, rep.Progress.Phase)
+	assert.Equal(t, core.OriginInitial, rep.Progress.Origin)
+	assert.Equal(t, core.PhaseLive, rep.Progress.Phase)
 	assert.False(t, rep.Progress.LastCheckpoint.IsZero())
 	assertExactlyOnce(t, e.sink.messages(), 23)
 
@@ -251,7 +252,7 @@ func TestRunExhaustsAndResumes(t *testing.T) {
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	assert.Equal(t, int64(0), rep.Published)
-	assert.Equal(t, OriginCheckpoint, rep.Progress.Origin)
+	assert.Equal(t, core.OriginCheckpoint, rep.Progress.Origin)
 	assert.False(t, rep.Progress.OriginTime.IsZero())
 
 	// New data arrives between runs: the next run picks up only that.
@@ -285,13 +286,13 @@ func TestBudgetSplitsBackfillAcrossRuns(t *testing.T) {
 		require.NoError(t, rep.Err)
 		require.True(t, rep.Complete(), "%+v", rep)
 		t.Logf("run %d: outcome=%s reason=%q published=%d duration=%s phase=%s", runs, rep.Outcome, rep.Reason, rep.Published, rep.Duration, rep.Progress.Phase)
-		if rep.Outcome == v2.OutcomeExhausted {
-			assert.Equal(t, PhaseLive, rep.Progress.Phase)
+		if rep.Outcome == core.OutcomeExhausted {
+			assert.Equal(t, core.PhaseLive, rep.Progress.Phase)
 			break
 		}
-		assert.Equal(t, v2.OutcomeMore, rep.Outcome)
+		assert.Equal(t, core.OutcomeMore, rep.Outcome)
 		assert.Equal(t, "budget spent", rep.Reason)
-		assert.Equal(t, PhaseBackfill, rep.Progress.Phase)
+		assert.Equal(t, core.PhaseBackfill, rep.Progress.Phase)
 		assert.Less(t, rep.Duration, time.Second, "a run stops at the first safe point after its budget")
 	}
 	assert.Greater(t, runs, 3, "the backfill took several runs")
@@ -398,7 +399,7 @@ func TestFencedRunCannotMoveCursor(t *testing.T) {
 	assert.True(t, rep.Fenced)
 	assert.False(t, rep.Persisted)
 	assert.False(t, rep.Complete())
-	require.ErrorIs(t, rep.Err, ErrFenced)
+	require.ErrorIs(t, rep.Err, core.ErrFenced)
 
 	// The owner's cursor was not moved by the stale run: its next run reads
 	// the 5 new items (which the stale run also sent: at-least-once).
@@ -421,7 +422,7 @@ func TestConcurrentJobsAreIndependent(t *testing.T) {
 		srv := httptest.NewServer(api)
 		defer srv.Close()
 		sinks[i] = &sink{}
-		rt, err := New(Settings{Info: e.rt.s.Info, Consumer: sinks[i].consumer(), Plugins: e.rt.s.Plugins})
+		rt, err := New(core.Settings{Info: e.info, Consumer: sinks[i].consumer()}, testPlugins)
 		require.NoError(t, err)
 		id := fmt.Sprintf("%s-%d", uniqueID(t), i)
 		wg.Add(1)
@@ -435,7 +436,7 @@ func TestConcurrentJobsAreIndependent(t *testing.T) {
 					if !assert.NoError(t, rep.Err) || !assert.True(t, rep.Complete()) {
 						return
 					}
-					if rep.Outcome == v2.OutcomeExhausted {
+					if rep.Outcome == core.OutcomeExhausted {
 						break
 					}
 				}
@@ -471,7 +472,7 @@ func TestEventsCarryInputProcessing(t *testing.T) {
 		}
 		return nil
 	})
-	rt, err := New(Settings{Info: e.rt.s.Info, Consumer: c, Plugins: e.rt.s.Plugins})
+	rt, err := New(core.Settings{Info: e.info, Consumer: c}, testPlugins)
 	require.NoError(t, err)
 	rep := rt.Run(context.Background(), e.job(uniqueID(t), srv.URL, map[string]any{
 		"tags":     []string{"forwarded", "preserve_original_event"},
