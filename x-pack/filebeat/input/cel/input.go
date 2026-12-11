@@ -337,7 +337,16 @@ func (i input) run(env v2.Context, src *source, cursor map[string]any, pub input
 		goodURL:    goodURL,
 	}
 
-	err = periodically(ctx, cfg.Interval, s.runCycle)
+	if env.Bounded != nil {
+		// The runtime schedules this input: do one cycle and report how it
+		// ended instead of waiting for the next interval.
+		err = s.runCycle(ctx)
+		if err == nil {
+			env.Bounded.Finish(s.bounded)
+		}
+	} else {
+		err = periodically(ctx, cfg.Interval, s.runCycle)
+	}
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		log.Infof("input stopped because context was cancelled with: %v", err)
@@ -374,6 +383,10 @@ type runSession struct {
 	cursor     map[string]any
 	goodCursor map[string]any
 	goodURL    string
+
+	// bounded is the result of the last cycle, reported to env.Bounded
+	// when the input runs as a bounded run.
+	bounded v2.RunResult
 }
 
 var _ lib.Emitter = (*sessionEmitter)(nil)
@@ -445,8 +458,16 @@ func (s *runSession) runCycle(ctx context.Context) error {
 			s.log.Debugw("coverage", "details", s.cov.Details())
 		}()
 	}
+	s.bounded = v2.RunResult{Outcome: v2.OutcomeExhausted}
 	for {
 		if wait := time.Until(waitUntil); wait > 0 {
+			if b := s.env.Bounded; b != nil && b.Deadline().Before(time.Now().Add(wait)) && !b.Deadline().IsZero() {
+				// The rate limit outlasts the budget. Stop here; everything
+				// published so far carries its cursor. The scheduler can
+				// start the next run when the limit resets.
+				s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "rate limited", NextRunAfter: wait}
+				return nil
+			}
 			if err := waitForRateLimit(runCtx, runSpan, s.tracer, wait); err != nil {
 				return err
 			}
@@ -478,12 +499,20 @@ func (s *runSession) runCycle(ctx context.Context) error {
 			okSpans(runSpan)
 			return nil
 		}
+		// want_more is true: this is the safe point of a bounded run. The
+		// events of this execution were published with the cursor that
+		// the next execution starts from.
+		if b := s.env.Bounded; b != nil && b.Spent() {
+			s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "budget spent"}
+			return nil
+		}
 	nextTry:
 		budget--
 		if budget <= 0 {
 			msg := "reached maximum number of CEL executions"
 			runSpan.SetAttributes(attribute.Bool("cel.periodic.max_execution_limited", true))
 			runSpan.SetStatus(codes.Unset, msg)
+			s.bounded = v2.RunResult{Outcome: v2.OutcomeMore, Reason: "max_executions reached"}
 			return nil
 		}
 	}
