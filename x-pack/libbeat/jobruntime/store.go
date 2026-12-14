@@ -6,12 +6,8 @@ package jobruntime
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,10 +18,15 @@ import (
 	"github.com/elastic/beats/v7/pkg/logp"
 )
 
-// ErrFenced is returned by a cursor write when a newer assignment of the
-// same job has written the cursor: this run lost the job and must not move
-// the cursor back.
-var ErrFenced = errors.New("cursor write refused: a newer assignment owns this job")
+// ErrFenced is returned by a state write or delete when a newer assignment
+// of the same job has written that key: this run lost the job and must not
+// move its state back.
+var ErrFenced = es.ErrFenced
+
+// DefaultTombstoneTTL is how long a deleted key keeps its fence. It must be
+// longer than any run can last, drain included: after it, a run that lost
+// its job long ago could write the key again.
+const DefaultTombstoneTTL = 24 * time.Hour
 
 // StoreSettings says where the job keeps its cursor: the agentless-state-*
 // indices of the job's own Elasticsearch, as the Beats receivers do.
@@ -34,11 +35,17 @@ type StoreSettings struct {
 	URL string
 	// APIKey is the raw "id:key" API key, not base64 encoded.
 	APIKey string
-	// Fence is the assignment's fencing token. Every cursor write carries
-	// it, and Elasticsearch refuses a write whose fence is lower than the
-	// one stored, so a run that lost its job cannot overwrite the cursor of
-	// the run that took it over. Zero disables fencing.
+	// Fence is the assignment's fencing token. Every state write and delete
+	// carries it as the document's external version, and Elasticsearch
+	// refuses one whose fence is lower than the one stored, so a run that
+	// lost its job cannot change the state of the run that took it over.
+	// It must be higher than any version already stored (documents written
+	// without a fence count their writes), so the coordinator issues it
+	// from the assignment time in milliseconds. Zero disables fencing.
 	Fence int64
+	// TombstoneTTL is how long a deleted key keeps its fence before the
+	// store sweeps it. Zero means DefaultTombstoneTTL.
+	TombstoneTTL time.Duration
 }
 
 // jobStore is the cursor store of one run. It is a backend.Registry over the
@@ -53,6 +60,7 @@ type jobStore struct {
 	conn  *eslegclient.Connection
 	ctx   context.Context
 	fence int64
+	ttl   time.Duration
 
 	mu         sync.Mutex // eslegclient.Connection is not safe for concurrent use
 	obs        storeObservation
@@ -81,7 +89,11 @@ func openJobStore(ctx context.Context, log *logp.Logger, s StoreSettings, name, 
 	if err := conn.Connect(ctx); err != nil {
 		return nil, fmt.Errorf("state store connect: %w", err)
 	}
-	js := &jobStore{log: log, conn: conn, ctx: ctx, fence: s.Fence, name: name, assignment: assignment}
+	ttl := s.TombstoneTTL
+	if ttl <= 0 {
+		ttl = DefaultTombstoneTTL
+	}
+	js := &jobStore{log: log, conn: conn, ctx: ctx, fence: s.Fence, ttl: ttl, name: name, assignment: assignment}
 	js.registry = statestore.NewRegistry(backendRegistry{js})
 	return js, nil
 }
@@ -110,7 +122,19 @@ func (r backendRegistry) Close() error { return nil }
 
 func (r backendRegistry) Access(name string) (backend.Store, error) {
 	js := r.js
-	return &observedStore{js: js, inner: es.NewStore(js.ctx, js.log, js.conn, name), index: "agentless-state-" + name}, nil
+	if js.fence <= 0 {
+		return &observedStore{js: js, inner: es.NewStore(js.ctx, js.log, js.conn, name)}, nil
+	}
+	inner := es.NewFencedStore(js.ctx, js.log, js.conn, name, js.fence)
+	js.mu.Lock()
+	n, err := inner.SweepTombstones(js.ttl)
+	js.mu.Unlock()
+	if err != nil {
+		js.log.Warnw("Could not sweep old state tombstones.", "error", err)
+	} else if n > 0 {
+		js.log.Debugw("Swept old state tombstones.", "deleted", n)
+	}
+	return &observedStore{js: js, inner: inner}, nil
 }
 
 type jobStates struct{ js *jobStore }
@@ -126,7 +150,6 @@ func (s jobStates) CleanupInterval() time.Duration { return 0 }
 type observedStore struct {
 	js    *jobStore
 	inner backend.Store
-	index string
 }
 
 func (s *observedStore) Close() error { return s.inner.Close() }
@@ -143,10 +166,22 @@ func (s *observedStore) Get(key string, to any) error {
 	return s.inner.Get(key, to)
 }
 
+// Remove deletes a key. In a fenced store it writes a tombstone carrying the
+// fence, so a run that lost its job cannot delete the state of the run that
+// took it over. A refused delete fails the run like a refused write; other
+// failed deletes leave stale state behind, which costs reprocessing at most,
+// so they are only returned.
 func (s *observedStore) Remove(key string) error {
 	s.js.mu.Lock()
 	defer s.js.mu.Unlock()
-	return s.inner.Remove(key)
+	err := s.inner.Remove(key)
+	if errors.Is(err, ErrFenced) {
+		s.js.obs.fenced = true
+		if s.js.obs.writeErr == nil {
+			s.js.obs.writeErr = err
+		}
+	}
+	return err
 }
 
 // Each is how inputs load their stored state when they open the store:
@@ -179,12 +214,7 @@ func (s *observedStore) Each(fn func(string, backend.ValueDecoder) (bool, error)
 func (s *observedStore) Set(key string, value any) error {
 	s.js.mu.Lock()
 	defer s.js.mu.Unlock()
-	var err error
-	if s.js.fence > 0 {
-		err = s.fencedSet(key, value)
-	} else {
-		err = s.inner.Set(key, value)
-	}
+	err := s.inner.Set(key, value)
 	if err != nil {
 		if errors.Is(err, ErrFenced) {
 			s.js.obs.fenced = true
@@ -196,52 +226,5 @@ func (s *observedStore) Set(key string, value any) error {
 	}
 	s.js.obs.writes++
 	s.js.obs.lastCheckpoint = time.Now()
-	return nil
-}
-
-// fencedSet writes the document the es backend writes ({"v": value,
-// "updated_at": ...}) plus the fence, with a script that refuses the write
-// when the stored fence is higher. The read and the check happen inside
-// Elasticsearch on the primary shard, so there is no race between two
-// workers.
-const fenceScript = `
-if (ctx._source.containsKey('fence') && ctx._source.fence > params.fence) {
-  ctx.op = 'noop';
-} else {
-  ctx._source.v = params.v;
-  ctx._source.updated_at = params.updated_at;
-  ctx._source.fence = params.fence;
-}`
-
-func (s *observedStore) fencedSet(key string, value any) error {
-	body := map[string]any{
-		"scripted_upsert": true,
-		"script": map[string]any{
-			"lang":   "painless",
-			"source": strings.TrimSpace(fenceScript),
-			"params": map[string]any{
-				"v":          value,
-				"updated_at": time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-				"fence":      s.js.fence,
-			},
-		},
-		"upsert": map[string]any{},
-	}
-	status, resp, err := s.js.conn.Request("POST", fmt.Sprintf("/%s/_update/%s", s.index, url.QueryEscape(key)), "", nil, body)
-	if err != nil {
-		return fmt.Errorf("cursor write (status %d): %w", status, err)
-	}
-	if status != http.StatusOK && status != http.StatusCreated {
-		return fmt.Errorf("cursor write: status %d", status)
-	}
-	var r struct {
-		Result string `json:"result"`
-	}
-	if err := json.Unmarshal(resp, &r); err != nil {
-		return fmt.Errorf("cursor write response: %w", err)
-	}
-	if r.Result == "noop" {
-		return ErrFenced
-	}
 	return nil
 }

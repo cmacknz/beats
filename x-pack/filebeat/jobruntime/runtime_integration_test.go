@@ -96,6 +96,14 @@ func (a *pagedAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // sink is the consumer: it records every message it accepted, in order, and
 // can be slowed down or made to fail.
+// sinkDelayKey, set on a run's ConsumeLogs context through Job.Decorate,
+// delays that run's deliveries only.
+type sinkDelayKey struct{}
+
+func withSinkDelay(d time.Duration) func(context.Context) context.Context {
+	return func(ctx context.Context) context.Context { return context.WithValue(ctx, sinkDelayKey{}, d) }
+}
+
 type sink struct {
 	mu       sync.Mutex
 	accepted []string
@@ -117,9 +125,13 @@ func (s *sink) consumer() consumer.Logs {
 				}
 			}
 		}
-		if s.delay > 0 {
+		delay := s.delay
+		if d, ok := ctx.Value(sinkDelayKey{}).(time.Duration); ok {
+			delay = d
+		}
+		if delay > 0 {
 			select {
-			case <-time.After(s.delay):
+			case <-time.After(delay):
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -377,7 +389,38 @@ func TestStopMidRunDrains(t *testing.T) {
 	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
-	assertExactlyOnce(t, e.sink.messages(), 200)
+	// CEL sends a page's cursor with its last event. A stop in the middle
+	// of publishing a page delivers the start of that page without its
+	// cursor, so the next run sends those events again: at-least-once.
+	// Nothing else may repeat.
+	assertNoLossOnePageRepeated(t, e.sink.messages(), 200)
+}
+
+// assertNoLossOnePageRepeated checks every item arrived, and that any repeats
+// are the start of a single page: fewer than a page, from a page boundary.
+func assertNoLossOnePageRepeated(t *testing.T, got []string, n int) {
+	t.Helper()
+	seen := map[string]int{}
+	for _, m := range got {
+		seen[m]++
+	}
+	var repeated []int
+	for i := range n {
+		c := seen[fmt.Sprintf("item-%d", i)]
+		assert.GreaterOrEqualf(t, c, 1, "item-%d lost", i)
+		assert.LessOrEqualf(t, c, 2, "item-%d", i)
+		if c == 2 {
+			repeated = append(repeated, i)
+		}
+	}
+	assert.Len(t, got, n+len(repeated), "no messages outside the items")
+	if len(repeated) == 0 {
+		return
+	}
+	t.Logf("repeated after the stop: items %d-%d (a partly published page)", repeated[0], repeated[len(repeated)-1])
+	assert.Less(t, len(repeated), pageSize, "less than one page repeated")
+	assert.Zero(t, repeated[0]%pageSize, "the repeats start at a page boundary")
+	assert.Equal(t, len(repeated)-1, repeated[len(repeated)-1]-repeated[0], "the repeats are contiguous")
 }
 
 func TestFencedRunCannotMoveCursor(t *testing.T) {

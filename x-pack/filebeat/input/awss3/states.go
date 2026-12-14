@@ -295,7 +295,6 @@ func newLexicographicalStateRegistry(log *logp.Logger, store *statestore.Store, 
 	if r.persistedTail == "" && r.heap.Len() > 0 {
 		if minState := r.heap.peek(); minState != nil {
 			r.persistedTail = minState.Key
-			_ = store.Remove(r.tailKey)
 			if err := store.Set(r.tailKey, struct {
 				Tail string `json:"tail"`
 			}{r.persistedTail}); err != nil {
@@ -359,7 +358,6 @@ func (r *lexicographicalStateRegistry) MarkObjectInFlight(key string) error {
 	if r.persistedTail == "" || key < r.persistedTail {
 		r.persistedTail = key
 		r.storeLock.Lock()
-		_ = r.store.Remove(r.tailKey)
 		err := r.store.Set(r.tailKey, struct {
 			Tail string `json:"tail"`
 		}{key})
@@ -549,15 +547,17 @@ func (r *lexicographicalStateRegistry) recomputeAndPersistTail() error {
 
 	r.persistedTail = newTail
 
-	// Remove old tail entry first before setting new value to keep state store file clean.
-	_ = r.store.Remove(r.tailKey)
-
-	if newTail != "" {
-		if err := r.store.Set(r.tailKey, struct {
-			Tail string `json:"tail"`
-		}{newTail}); err != nil {
-			return fmt.Errorf("failed to persist tail key: %w", err)
-		}
+	// Set overwrites the tail in place. Removing it first would leave a
+	// window with no tail, and in a fenced store a run that lost its job
+	// would delete the tail and then fail to write it.
+	if newTail == "" {
+		_ = r.store.Remove(r.tailKey)
+		return nil
+	}
+	if err := r.store.Set(r.tailKey, struct {
+		Tail string `json:"tail"`
+	}{newTail}); err != nil {
+		return fmt.Errorf("failed to persist tail key: %w", err)
 	}
 	return nil
 }
