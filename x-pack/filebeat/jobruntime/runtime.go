@@ -5,16 +5,21 @@
 // Package jobruntime is Filebeat's adapter to the shared job runtime in
 // x-pack/libbeat/jobruntime. It runs Filebeat v2 inputs, unchanged, as
 // bounded jobs: it creates the input from its plugin, applies the same
-// input settings Filebeat applies, and runs it under a v2.Once scheduler,
-// so an input that collects through v2.Context.Schedule does one cycle on
-// the job's budget instead of looping on its interval. The input never
+// input settings Filebeat applies, and runs it under a scheduler of its
+// own, so an input that collects through v2.Context.Schedule does one cycle
+// on the job's budget instead of looping on its interval. The input never
 // knows the difference.
+//
+// Run creates the input for one run and closes it (v2.Once). RunParked
+// keeps it alive, idle, between runs (v2.Triggered), for inputs such as CEL
+// that carry state in memory from one interval to the next.
 package jobruntime
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/elastic/beats/v7/filebeat/channel"
 	v2 "github.com/elastic/beats/v7/filebeat/input/v2"
@@ -53,27 +58,71 @@ func (r *Runtime) Run(ctx context.Context, job core.Job) core.Report {
 	return r.core.Run(ctx, job, r.runInput)
 }
 
+// RunParked runs one bounded run of a Filebeat input that stays parked,
+// alive but idle, between its runs, so the next run of the same job
+// continues from its in-memory state. See core.Runtime.RunParked. CEL needs
+// it: a CEL program persists only its cursor, and many integrations keep
+// their pagination or their session in the rest of state.
+func (r *Runtime) RunParked(ctx context.Context, job core.Job) core.Report {
+	return r.core.RunParked(ctx, job, func() core.Parked {
+		return &parkedInput{r: r, trigger: v2.NewTriggered()}
+	})
+}
+
+// Evict closes the job's parked input, if any. See core.Runtime.Evict.
+func (r *Runtime) Evict(jobID string) bool { return r.core.Evict(jobID) }
+
+// Parked returns how many inputs are parked or running a parked run.
+func (r *Runtime) Parked() int { return r.core.Parked() }
+
 func (r *Runtime) runInput(ctx context.Context, job core.Job, env core.Env) (core.Result, bool, error) {
+	// The only thing that makes this a bounded run: the scheduler runs one
+	// cycle on the job's budget instead of looping on the input's interval.
+	once := v2.NewOnce(env.Deadline)
+	runErr := r.start(ctx, job, env, once)
+	res, finished := once.Result()
+	return result(res), finished, runErr
+}
+
+// parkedInput is a v2 input under a v2.Triggered scheduler: it runs a cycle
+// when the runtime ticks it and waits in between.
+type parkedInput struct {
+	r       *Runtime
+	trigger *v2.Triggered
+}
+
+func (p *parkedInput) Start(ctx context.Context, job core.Job, env core.Env) error {
+	return p.r.start(ctx, job, env, p.trigger)
+}
+
+func (p *parkedInput) Tick(ctx context.Context, deadline time.Time) (core.Result, bool) {
+	res, finished := p.trigger.Tick(ctx, deadline)
+	return result(res), finished
+}
+
+// start creates the job's input and runs it under scheduler until it
+// returns.
+func (r *Runtime) start(ctx context.Context, job core.Job, env core.Env, scheduler v2.Scheduler) error {
 	inputType, err := job.Config.String("type", -1)
 	if err != nil {
-		return core.Result{}, false, fmt.Errorf("input config has no type: %w", err)
+		return fmt.Errorf("input config has no type: %w", err)
 	}
 	factory, ok := r.plugins[inputType]
 	if !ok {
-		return core.Result{}, false, fmt.Errorf("input type %q does not support bounded runs", inputType)
+		return fmt.Errorf("input type %q does not support bounded runs", inputType)
 	}
 	if env.States == nil {
-		return core.Result{}, false, errors.New("filebeat inputs need a cursor store")
+		return errors.New("filebeat inputs need a cursor store")
 	}
 	log := env.Logger.With("input.type", inputType)
 
 	cfg, err := conf.NewConfigFrom(job.Config)
 	if err != nil {
-		return core.Result{}, false, err
+		return err
 	}
 	// The job id is the input id: it keys the cursor.
 	if err := cfg.SetString("id", -1, job.ID); err != nil {
-		return core.Result{}, false, err
+		return err
 	}
 
 	plugin := factory(log, env.States)
@@ -82,20 +131,17 @@ func (r *Runtime) runInput(ctx context.Context, job core.Job, env core.Env) (cor
 	env.OnClose(func() { plugin.Manager.Close() })
 	inp, err := plugin.Manager.Create(cfg)
 	if err != nil {
-		return core.Result{}, false, fmt.Errorf("configure input: %w", err)
+		return fmt.Errorf("configure input: %w", err)
 	}
 
 	info := env.Info
 	info.Logger = log
 	connector, err := channel.WithCommonInputSettings(info, env.Pipeline, cfg)
 	if err != nil {
-		return core.Result{}, false, fmt.Errorf("input settings: %w", err)
+		return fmt.Errorf("input settings: %w", err)
 	}
 
-	// The only thing that makes this a bounded run: the scheduler runs one
-	// cycle on the job's budget instead of looping on the input's interval.
-	once := v2.NewOnce(env.Deadline)
-	runErr := inp.Run(v2.Context{
+	return inp.Run(v2.Context{
 		Logger:          log,
 		ID:              job.ID,
 		IDWithoutName:   job.ID,
@@ -103,16 +149,17 @@ func (r *Runtime) runInput(ctx context.Context, job core.Job, env core.Env) (cor
 		Agent:           info,
 		Cancelation:     ctx,
 		MetricsRegistry: monitoring.NewRegistry(),
-		Scheduler:       once,
+		Scheduler:       scheduler,
 	}, connector)
+}
 
-	res, finished := once.Result()
+func result(res v2.RunResult) core.Result {
 	return core.Result{
 		Outcome:      outcome(res.Outcome),
 		Reason:       res.Reason,
 		NextRunAfter: res.NextRunAfter,
 		Err:          res.Err,
-	}, finished, runErr
+	}
 }
 
 func outcome(o v2.RunOutcome) core.Outcome {

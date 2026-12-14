@@ -94,3 +94,41 @@ func TestOnceMergesSources(t *testing.T) {
 	_, ok := failed.Result()
 	assert.False(t, ok)
 }
+
+func TestTriggeredRunsOneCyclePerTick(t *testing.T) {
+	trig := NewTriggered()
+	ctx, cancel := context.WithCancel(context.Background())
+	var cycles int
+	exited := make(chan error, 1)
+	go func() {
+		// State kept between cycles, as an input would.
+		exited <- trig.Run(ctx, Pace{Interval: time.Hour}, func(_ context.Context, b Budget) (RunResult, error) {
+			cycles++
+			if b.Spent() {
+				return RunResult{Outcome: OutcomeMore, Reason: "budget spent"}, nil
+			}
+			return RunResult{Outcome: OutcomeExhausted}, nil
+		})
+	}()
+
+	res, finished := trig.Tick(context.Background(), time.Time{})
+	require.True(t, finished)
+	assert.Equal(t, OutcomeExhausted, res.Outcome)
+
+	res, finished = trig.Tick(context.Background(), time.Now().Add(-time.Second))
+	require.True(t, finished)
+	assert.Equal(t, OutcomeMore, res.Outcome)
+
+	// No tick, no cycle: the input waits.
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 2, cycles)
+
+	cancel()
+	require.ErrorIs(t, <-exited, context.Canceled)
+
+	// A tick nobody answers ends with its context.
+	tctx, tcancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer tcancel()
+	_, finished = trig.Tick(tctx, time.Time{})
+	assert.False(t, finished)
+}

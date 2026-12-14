@@ -423,42 +423,6 @@ func assertNoLossOnePageRepeated(t *testing.T, got []string, n int) {
 	assert.Equal(t, len(repeated)-1, repeated[len(repeated)-1]-repeated[0], "the repeats are contiguous")
 }
 
-func TestFencedRunCannotMoveCursor(t *testing.T) {
-	e := newEnv(t)
-	api := &pagedAPI{}
-	api.add(10)
-	srv := httptest.NewServer(api)
-	defer srv.Close()
-	id := uniqueID(t)
-
-	// The current owner (fence 2) runs.
-	j := e.job(id, srv.URL, nil)
-	j.Store.Fence = 2
-	rep := e.rt.Run(context.Background(), j)
-	require.NoError(t, rep.Err)
-	require.True(t, rep.Complete())
-
-	// A stale worker still holding an older assignment (fence 1) runs from
-	// an empty cursor view. Its cursor writes are refused.
-	api.add(5)
-	stale := e.job(id, srv.URL, nil)
-	stale.Store.Fence = 1
-	rep = e.rt.Run(context.Background(), stale)
-	assert.True(t, rep.Fenced)
-	assert.False(t, rep.Persisted)
-	assert.False(t, rep.Complete())
-	require.ErrorIs(t, rep.Err, core.ErrFenced)
-
-	// The owner's cursor was not moved by the stale run: its next run reads
-	// the 5 new items (which the stale run also sent: at-least-once).
-	j = e.job(id, srv.URL, nil)
-	j.Store.Fence = 3
-	rep = e.rt.Run(context.Background(), j)
-	require.NoError(t, rep.Err)
-	assert.True(t, rep.Complete())
-	assert.Equal(t, int64(5), rep.Published)
-}
-
 func TestConcurrentJobsAreIndependent(t *testing.T) {
 	e := newEnv(t)
 	const jobs = 8

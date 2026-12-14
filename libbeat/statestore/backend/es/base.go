@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 
 	"github.com/elastic/beats/v7/libbeat/common/transform/typeconv"
@@ -39,13 +38,7 @@ type baseStore struct {
 	name  string
 	index string
 	log   *logp.Logger
-	fence int64
 }
-
-// ErrFenced is returned by a write or a delete of a fenced store when the
-// document was already written with a higher fence: a newer owner holds the
-// store, and this writer must stop.
-var ErrFenced = errors.New("state write refused: a newer owner holds this store")
 
 const docType = "_doc"
 
@@ -61,52 +54,6 @@ func NewStore(ctx context.Context, log *logp.Logger, cli *eslegclient.Connection
 		log:   log,
 		ctx:   ctx,
 	}
-}
-
-// NewFencedStore returns a store whose writes and deletes are fenced.
-//
-// Every write carries fence as the document's external version
-// (version_type=external_gte), so Elasticsearch refuses it, on the primary
-// shard and atomically with the write, when the document already holds a
-// higher fence. One owner writes the same key many times with the same
-// fence, so an equal fence is accepted.
-//
-// A delete writes a tombstone instead of deleting the document. Elasticsearch
-// keeps the version of a deleted document only for index.gc_deletes (60s by
-// default); after that an older owner could write the key again. A tombstone
-// keeps the fence for as long as it exists. Get, Has and Each treat a
-// tombstone as a missing key, and SweepTombstones removes old ones.
-//
-// The fence must be higher than any version already stored. Documents
-// written without a fence carry Elasticsearch's own version, which counts
-// their writes, so fences should come from something large such as the
-// assignment time in milliseconds.
-func NewFencedStore(ctx context.Context, log *logp.Logger, cli *eslegclient.Connection, name string, fence int64) *baseStore {
-	s := NewStore(ctx, log, cli, name)
-	s.fence = fence
-	return s
-}
-
-func (b *baseStore) versionParams() map[string]string {
-	if b.fence <= 0 {
-		return nil
-	}
-	return map[string]string{
-		"version":      strconv.FormatInt(b.fence, 10),
-		"version_type": "external_gte",
-	}
-}
-
-// put indexes body at key, fenced if the store is.
-func (b *baseStore) put(key string, body any) error {
-	status, _, err := b.cli.Request("PUT", fmt.Sprintf("/%s/%s/%s", b.index, docType, url.QueryEscape(key)), "", b.versionParams(), body)
-	if err != nil {
-		if b.fence > 0 && status == http.StatusConflict {
-			return fmt.Errorf("%w (key %s, fence %d)", ErrFenced, key, b.fence)
-		}
-		return err
-	}
-	return nil
 }
 
 func (b *baseStore) Get(key string, to any) error {
@@ -131,9 +78,6 @@ func (b *baseStore) get(key string, to any) error {
 	err = json.Unmarshal(data, &qr)
 	if err != nil {
 		return err
-	}
-	if qr.Source.Deleted {
-		return ErrKeyUnknown
 	}
 
 	err = json.Unmarshal(qr.Source.Value, to)
@@ -230,9 +174,6 @@ func (b *baseStore) Each(fn func(string, backend.ValueDecoder) (bool, error)) er
 		}
 
 		for _, hit := range page.Hits.Hits {
-			if hit.Source.Deleted {
-				continue
-			}
 			var e entry
 			if err := json.Unmarshal(hit.Source.Value, &e.value); err != nil {
 				return err
@@ -259,7 +200,12 @@ func (b *baseStore) Set(key string, value any) error {
 		return nil
 	}
 
-	return b.put(key, renderRequest(value))
+	doc := renderRequest(value)
+	_, _, err := b.cli.Request("PUT", fmt.Sprintf("/%s/%s/%s", b.index, docType, url.QueryEscape(key)), "", nil, doc)
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 func (b *baseStore) Remove(key string) error {
@@ -267,46 +213,11 @@ func (b *baseStore) Remove(key string) error {
 		return nil
 	}
 
-	if b.fence > 0 {
-		return b.put(key, tombstone{Deleted: true, UpdatedAt: now()})
-	}
 	_, _, err := b.cli.Delete(b.index, docType, url.QueryEscape(key), nil)
 	if err != nil {
 		return err
 	}
 	return nil
-}
-
-// SweepTombstones deletes the tombstones written more than olderThan ago and
-// returns how many it deleted. Once a tombstone is gone, a writer with an
-// older fence could write its key again, so olderThan must be longer than
-// any run can last, drain included.
-func (b *baseStore) SweepTombstones(olderThan time.Duration) (int64, error) {
-	if b == nil {
-		return 0, nil
-	}
-	body := map[string]any{
-		"query": map[string]any{"bool": map[string]any{"filter": []any{
-			map[string]any{"term": map[string]any{"deleted": true}},
-			map[string]any{"range": map[string]any{"updated_at": map[string]any{
-				"lt": time.Now().Add(-olderThan).UTC().Format(timeFormat),
-			}}},
-		}}},
-	}
-	status, data, err := b.cli.Request("POST", "/"+b.index+"/_delete_by_query", "", map[string]string{"conflicts": "proceed", "refresh": "true"}, body)
-	if err != nil {
-		if status == http.StatusNotFound {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("sweep tombstones in %s: %w", b.index, err)
-	}
-	var r struct {
-		Deleted int64 `json:"deleted"`
-	}
-	if err := json.Unmarshal(data, &r); err != nil {
-		return 0, fmt.Errorf("sweep tombstones in %s: %w", b.index, err)
-	}
-	return r.Deleted, nil
 }
 
 func (b *baseStore) Close() error {
@@ -316,20 +227,9 @@ func (b *baseStore) Close() error {
 type queryResult struct {
 	Found  bool `json:"found"`
 	Source struct {
-		Value   json.RawMessage `json:"v"`
-		Deleted bool            `json:"deleted"`
+		Value json.RawMessage `json:"v"`
 	} `json:"_source"`
 }
-
-// tombstone marks a key deleted by a fenced store.
-type tombstone struct {
-	Deleted   bool   `struct:"deleted"`
-	UpdatedAt string `struct:"updated_at"`
-}
-
-const timeFormat = "2006-01-02T15:04:05.000Z"
-
-func now() string { return time.Now().UTC().Format(timeFormat) }
 
 type doc struct {
 	Value     any `struct:"v"`
@@ -347,14 +247,13 @@ func (e entry) Decode(to any) error {
 func renderRequest(val any) doc {
 	return doc{
 		Value:     val,
-		UpdatedAt: now(),
+		UpdatedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 	}
 }
 
 type searchResult struct {
 	ID     string `json:"_id"`
 	Source struct {
-		Value   json.RawMessage `json:"v"`
-		Deleted bool            `json:"deleted"`
+		Value json.RawMessage `json:"v"`
 	} `json:"_source"`
 }

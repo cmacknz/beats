@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/elastic/beats/v7/libbeat/statestore"
-	"github.com/elastic/beats/v7/libbeat/statestore/backend/es"
 	"github.com/elastic/beats/v7/pkg/logp/logptest"
 )
 
@@ -55,41 +53,6 @@ func esDo(t *testing.T, esURL, method, path, body string, out any) int {
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(out))
 	}
 	return resp.StatusCode
-}
-
-func uniqueStoreName(prefix string) string {
-	return prefix + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-}
-
-// openStore opens the store of one run: what an input sees.
-func openStore(t *testing.T, s StoreSettings, name, assignment string, fence int64) (*jobStore, *statestore.Store) {
-	t.Helper()
-	s.Fence = fence
-	js, err := openJobStore(context.Background(), logptest.NewTestingLogger(t, ""), s, name, assignment)
-	require.NoError(t, err)
-	st, err := js.States().StoreFor("", "")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		st.Close()
-		_ = js.Close()
-	})
-	return js, st
-}
-
-type cursorValue struct {
-	By string `json:"by"`
-	N  int    `json:"n"`
-}
-
-func getCursor(t *testing.T, st *statestore.Store, key string) (cursorValue, bool) {
-	t.Helper()
-	var v cursorValue
-	err := st.Get(key, &v)
-	if errors.Is(err, es.ErrKeyUnknown) {
-		return v, false
-	}
-	require.NoError(t, err)
-	return v, true
 }
 
 // A run loads every stored entry, not just the first page: aws-s3 keeps

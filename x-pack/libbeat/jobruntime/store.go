@@ -6,7 +6,6 @@ package jobruntime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -18,16 +17,6 @@ import (
 	"github.com/elastic/beats/v7/pkg/logp"
 )
 
-// ErrFenced is returned by a state write or delete when a newer assignment
-// of the same job has written that key: this run lost the job and must not
-// move its state back.
-var ErrFenced = es.ErrFenced
-
-// DefaultTombstoneTTL is how long a deleted key keeps its fence. It must be
-// longer than any run can last, drain included: after it, a run that lost
-// its job long ago could write the key again.
-const DefaultTombstoneTTL = 24 * time.Hour
-
 // StoreSettings says where the job keeps its cursor: the agentless-state-*
 // indices of the job's own Elasticsearch, as the Beats receivers do.
 type StoreSettings struct {
@@ -35,32 +24,24 @@ type StoreSettings struct {
 	URL string
 	// APIKey is the raw "id:key" API key, not base64 encoded.
 	APIKey string
-	// Fence is the assignment's fencing token. Every state write and delete
-	// carries it as the document's external version, and Elasticsearch
-	// refuses one whose fence is lower than the one stored, so a run that
-	// lost its job cannot change the state of the run that took it over.
-	// It must be higher than any version already stored (documents written
-	// without a fence count their writes), so the coordinator issues it
-	// from the assignment time in milliseconds. Zero disables fencing.
-	Fence int64
-	// TombstoneTTL is how long a deleted key keeps its fence before the
-	// store sweeps it. Zero means DefaultTombstoneTTL.
-	TombstoneTTL time.Duration
 }
 
-// jobStore is the cursor store of one run. It is a backend.Registry over the
-// job's Elasticsearch, built for the run and closed after it, so no state,
-// connection or context outlives the run or is shared with another job.
+// jobStore is the cursor store of one run, or of one parked session. It is a
+// backend.Registry over the job's Elasticsearch, closed with the run or the
+// session, so no state, connection or context is shared with another job.
+//
+// Writes are not fenced. Inputs write state only after the events it
+// describes were ACKed, so a run that overlaps a newer one of the same job
+// can move state back, never ahead of what was delivered: the cost is
+// events sent again, not events lost.
 //
 // It also observes the store for the run report: whether a checkpoint was
 // found at start (progress origin), when the last cursor write succeeded
 // (progress last checkpoint) and whether any write failed (persisted).
 type jobStore struct {
-	log   *logp.Logger
-	conn  *eslegclient.Connection
-	ctx   context.Context
-	fence int64
-	ttl   time.Duration
+	log  *logp.Logger
+	conn *eslegclient.Connection
+	ctx  context.Context
 
 	mu         sync.Mutex // eslegclient.Connection is not safe for concurrent use
 	obs        storeObservation
@@ -75,7 +56,6 @@ type storeObservation struct {
 	lastCheckpoint time.Time // last successful write in this run
 	writes         int64
 	writeErr       error // first failed write
-	fenced         bool
 }
 
 func openJobStore(ctx context.Context, log *logp.Logger, s StoreSettings, name, assignment string) (*jobStore, error) {
@@ -89,11 +69,7 @@ func openJobStore(ctx context.Context, log *logp.Logger, s StoreSettings, name, 
 	if err := conn.Connect(ctx); err != nil {
 		return nil, fmt.Errorf("state store connect: %w", err)
 	}
-	ttl := s.TombstoneTTL
-	if ttl <= 0 {
-		ttl = DefaultTombstoneTTL
-	}
-	js := &jobStore{log: log, conn: conn, ctx: ctx, fence: s.Fence, ttl: ttl, name: name, assignment: assignment}
+	js := &jobStore{log: log, conn: conn, ctx: ctx, name: name, assignment: assignment}
 	js.registry = statestore.NewRegistry(backendRegistry{js})
 	return js, nil
 }
@@ -114,6 +90,14 @@ func (js *jobStore) observation() storeObservation {
 	return js.obs
 }
 
+// beginRun resets what is observed per run. A parked session keeps one
+// store over many runs.
+func (js *jobStore) beginRun() {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	js.obs.writes, js.obs.writeErr, js.obs.lastCheckpoint = 0, nil, time.Time{}
+}
+
 // backendRegistry is the backend.Registry the statestore.Registry wraps.
 // Closing it is a no-op: the connection is closed by jobStore.Close.
 type backendRegistry struct{ js *jobStore }
@@ -122,19 +106,7 @@ func (r backendRegistry) Close() error { return nil }
 
 func (r backendRegistry) Access(name string) (backend.Store, error) {
 	js := r.js
-	if js.fence <= 0 {
-		return &observedStore{js: js, inner: es.NewStore(js.ctx, js.log, js.conn, name)}, nil
-	}
-	inner := es.NewFencedStore(js.ctx, js.log, js.conn, name, js.fence)
-	js.mu.Lock()
-	n, err := inner.SweepTombstones(js.ttl)
-	js.mu.Unlock()
-	if err != nil {
-		js.log.Warnw("Could not sweep old state tombstones.", "error", err)
-	} else if n > 0 {
-		js.log.Debugw("Swept old state tombstones.", "deleted", n)
-	}
-	return &observedStore{js: js, inner: inner}, nil
+	return &observedStore{js: js, inner: es.NewStore(js.ctx, js.log, js.conn, name)}, nil
 }
 
 type jobStates struct{ js *jobStore }
@@ -166,22 +138,10 @@ func (s *observedStore) Get(key string, to any) error {
 	return s.inner.Get(key, to)
 }
 
-// Remove deletes a key. In a fenced store it writes a tombstone carrying the
-// fence, so a run that lost its job cannot delete the state of the run that
-// took it over. A refused delete fails the run like a refused write; other
-// failed deletes leave stale state behind, which costs reprocessing at most,
-// so they are only returned.
 func (s *observedStore) Remove(key string) error {
 	s.js.mu.Lock()
 	defer s.js.mu.Unlock()
-	err := s.inner.Remove(key)
-	if errors.Is(err, ErrFenced) {
-		s.js.obs.fenced = true
-		if s.js.obs.writeErr == nil {
-			s.js.obs.writeErr = err
-		}
-	}
-	return err
+	return s.inner.Remove(key)
 }
 
 // Each is how inputs load their stored state when they open the store:
@@ -216,9 +176,6 @@ func (s *observedStore) Set(key string, value any) error {
 	defer s.js.mu.Unlock()
 	err := s.inner.Set(key, value)
 	if err != nil {
-		if errors.Is(err, ErrFenced) {
-			s.js.obs.fenced = true
-		}
 		if s.js.obs.writeErr == nil {
 			s.js.obs.writeErr = err
 		}

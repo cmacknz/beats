@@ -180,25 +180,12 @@ func (o *Once) Remaining() time.Duration {
 	return o.deadline.Sub(o.now())
 }
 
-// record merges a cycle's result: OutcomeMore wins over OutcomeExhausted,
-// the shortest non-zero NextRunAfter is kept, and so is the first Err.
+// record merges a cycle's result; see mergeResult.
 func (o *Once) record(r RunResult) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !o.ran {
-		o.result, o.ran = r, true
-		return
-	}
-	if r.Outcome > o.result.Outcome {
-		o.result.Outcome = r.Outcome
-		o.result.Reason = r.Reason
-	}
-	if r.NextRunAfter > 0 && (o.result.NextRunAfter == 0 || r.NextRunAfter < o.result.NextRunAfter) {
-		o.result.NextRunAfter = r.NextRunAfter
-	}
-	if o.result.Err == nil {
-		o.result.Err = r.Err
-	}
+	mergeResult(&o.result, !o.ran, r)
+	o.ran = true
 }
 
 // Result returns the merged result and whether any cycle finished.
@@ -206,4 +193,138 @@ func (o *Once) Result() (RunResult, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.result, o.ran
+}
+
+// Triggered is the Scheduler of a runtime that keeps an input alive between
+// its cycles and decides itself when each one runs. Run does not return
+// after a cycle: it waits, idle, for the next Tick. The input keeps its
+// setup and its in-memory state between cycles exactly as under Periodic;
+// only the clock is the runtime's.
+//
+// An input with several sources (input-cursor) shares one Triggered: a Tick
+// runs one cycle of every source that is waiting, and merges their results.
+type Triggered struct {
+	now func() time.Time
+
+	mu       sync.Mutex
+	wake     chan struct{} // closed and replaced on every change
+	gen      uint64        // the current tick
+	open     bool          // a Tick is waiting for cycles
+	deadline time.Time
+	running  int // cycles of the current tick in progress
+	ran      int // cycles of the current tick that finished
+	result   RunResult
+}
+
+func NewTriggered() *Triggered {
+	return &Triggered{now: time.Now, wake: make(chan struct{})}
+}
+
+func (t *Triggered) changedLocked() {
+	close(t.wake)
+	t.wake = make(chan struct{})
+}
+
+func (t *Triggered) Run(ctx context.Context, _ Pace, cycle Cycle) error {
+	var seen uint64
+	for {
+		t.mu.Lock()
+		for !t.open || t.gen == seen {
+			wake := t.wake
+			t.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wake:
+			}
+			t.mu.Lock()
+		}
+		seen = t.gen
+		t.running++
+		budget := deadlineBudget{deadline: t.deadline, now: t.now}
+		t.mu.Unlock()
+
+		res, err := cycle(ctx, budget)
+
+		t.mu.Lock()
+		t.running--
+		if err == nil {
+			mergeResult(&t.result, t.ran == 0, res)
+			t.ran++
+		}
+		t.changedLocked()
+		t.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// Tick runs one cycle of the input on a budget ending at deadline (zero: no
+// budget) and returns its result. It waits for the input to reach Run if it
+// is still setting up. finished is false when ctx ended first; the input is
+// then in an unknown place and should be stopped.
+func (t *Triggered) Tick(ctx context.Context, deadline time.Time) (res RunResult, finished bool) {
+	t.mu.Lock()
+	t.gen++
+	t.open = true
+	t.deadline = deadline
+	t.ran = 0
+	t.result = RunResult{}
+	t.changedLocked()
+	for t.ran == 0 || t.running > 0 {
+		wake := t.wake
+		t.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			t.mu.Lock()
+			t.open = false
+			t.mu.Unlock()
+			return RunResult{}, false
+		case <-wake:
+		}
+		t.mu.Lock()
+	}
+	t.open = false
+	res = t.result
+	t.mu.Unlock()
+	return res, true
+}
+
+// deadlineBudget is a Budget that is spent at its deadline; a zero deadline
+// is never spent.
+type deadlineBudget struct {
+	deadline time.Time
+	now      func() time.Time
+}
+
+func (b deadlineBudget) Spent() bool {
+	return !b.deadline.IsZero() && !b.now().Before(b.deadline)
+}
+
+func (b deadlineBudget) Remaining() time.Duration {
+	if b.deadline.IsZero() {
+		return math.MaxInt64
+	}
+	return b.deadline.Sub(b.now())
+}
+
+// mergeResult merges the result of one source's cycle into dst: OutcomeMore
+// wins over OutcomeExhausted, the shortest non-zero NextRunAfter is kept,
+// and so is the first Err.
+func mergeResult(dst *RunResult, first bool, r RunResult) {
+	if first {
+		*dst = r
+		return
+	}
+	if r.Outcome > dst.Outcome {
+		dst.Outcome = r.Outcome
+		dst.Reason = r.Reason
+	}
+	if r.NextRunAfter > 0 && (dst.NextRunAfter == 0 || r.NextRunAfter < dst.NextRunAfter) {
+		dst.NextRunAfter = r.NextRunAfter
+	}
+	if dst.Err == nil {
+		dst.Err = r.Err
+	}
 }

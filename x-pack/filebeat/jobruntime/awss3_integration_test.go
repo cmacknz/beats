@@ -363,111 +363,42 @@ func TestS3PollingStopDoesNotLoseObject(t *testing.T) {
 	assertEach(t, a.sink.messages(), want, false)
 }
 
-// Polling: the case fencing is for. A run of an older assignment starts,
-// reads the stored states and is slow to deliver. The job moves on: a run of
-// the newer assignment reads the same states, delivers the same objects and
-// records them. When the old run's deliveries are finally ACKed, its state
-// writes are refused, it reports Fenced, and the newer assignment's states
-// are as it left them.
-func TestS3PollingOverlappingStaleRunIsFenced(t *testing.T) {
-	for _, mode := range []struct {
-		name  string
-		extra map[string]any
-		// tailBug: lexicographical mode stores the smallest in-flight key
-		// as the tail before it is delivered, and lists with StartAfter =
-		// tail, which S3 treats as exclusive. A run that reads the store
-		// while another has an object in flight, or after a crash, skips
-		// that object. This is upstream behaviour, unrelated to fencing.
-		tailBug bool
-	}{
-		{"default", nil, false},
-		{"lexicographical", map[string]any{"lexicographical_ordering": true}, true},
-	} {
-		t.Run(mode.name, func(t *testing.T) {
-			a := newAWSEnv(t)
-			id := uniqueID(t)
-			fence := time.Now().UnixMilli()
-			job := func(f int64) core.Job {
-				j := a.pollJob(id, mode.extra)
-				j.Store.Fence = f
-				return j
-			}
-			var want []string
-			for i := range 3 {
-				want = append(want, a.putObject(t, fmt.Sprintf("obj-%02d.log", i), 2)...)
-			}
-
-			// The old assignment's run: its deliveries take 2s.
-			stale := job(fence)
-			stale.Decorate = withSinkDelay(2 * time.Second)
-			staleRep := make(chan core.Report, 1)
-			go func() { staleRep <- a.rt.Run(context.Background(), stale) }()
-			time.Sleep(500 * time.Millisecond) // it has read the states and is delivering
-
-			// The new assignment's run reads the same (empty) states.
-			rep := a.rt.Run(context.Background(), job(fence+1))
-			logReport(t, 1, rep)
-			require.NoError(t, rep.Err)
-			require.True(t, rep.Complete())
-			if mode.tailBug {
-				t.Logf("lexicographical: the new run read %d of 6 lines; it skipped the old run's in-flight tail object", rep.Published)
-			} else {
-				assert.Equal(t, core.OriginInitial, rep.Progress.Origin, "the old run had recorded nothing yet")
-				assert.EqualValues(t, 6, rep.Published)
-			}
-
-			old := <-staleRep
-			logReport(t, 2, old)
-			assert.EqualValues(t, 6, old.Acked, "the old run delivered too: at-least-once")
-			assert.True(t, old.Fenced, "the old run's state writes were refused")
-			assert.False(t, old.Complete())
-			require.ErrorIs(t, old.Err, core.ErrFenced)
-
-			// The newer assignment's states were not touched: nothing to read.
-			rep = a.rt.Run(context.Background(), job(fence+2))
-			logReport(t, 3, rep)
-			require.NoError(t, rep.Err)
-			require.True(t, rep.Complete())
-			assert.False(t, rep.Fenced)
-			assert.Zero(t, rep.Published)
-			assertEach(t, a.sink.messages(), want, false)
-		})
-	}
-}
-
-// Polling: fencing is per key. A run of an older assignment that starts after
-// the newer one cannot change the states the newer one wrote, but it can
-// record objects the newer one has not seen. Those states are written only
-// after the old run's events were ACKed, so they are true: the newer
-// assignment skips objects that were delivered, and nothing is lost.
-func TestS3PollingLateStaleRunRecordsOnlyNewObjects(t *testing.T) {
+// Polling: state writes are not fenced. A run of an older assignment that
+// overlaps a newer one delivers the same objects (at-least-once) and records
+// them too. Both record only what was delivered, so nothing is lost and the
+// next run has nothing to read.
+func TestS3PollingOverlappingRunsLoseNothing(t *testing.T) {
 	a := newAWSEnv(t)
 	id := uniqueID(t)
-	fence := time.Now().UnixMilli()
-	run := func(f int64) core.Report {
-		j := a.pollJob(id, nil)
-		j.Store.Fence = f
-		return a.rt.Run(context.Background(), j)
-	}
 	var want []string
 	for i := range 3 {
 		want = append(want, a.putObject(t, fmt.Sprintf("obj-%02d.log", i), 2)...)
 	}
-	rep := run(fence)
+
+	// The old assignment's run: its deliveries take 2s.
+	stale := a.pollJob(id, nil)
+	stale.Decorate = withSinkDelay(2 * time.Second)
+	staleRep := make(chan core.Report, 1)
+	go func() { staleRep <- a.rt.Run(context.Background(), stale) }()
+	time.Sleep(500 * time.Millisecond) // it has read the states and is delivering
+
+	// The new assignment's run reads the same (empty) states.
+	rep := a.rt.Run(context.Background(), a.pollJob(id, nil))
+	logReport(t, 1, rep)
 	require.NoError(t, rep.Err)
-	require.EqualValues(t, 6, rep.Published)
+	require.True(t, rep.Complete())
+	assert.EqualValues(t, 6, rep.Published)
 
-	for i := 3; i < 5; i++ {
-		want = append(want, a.putObject(t, fmt.Sprintf("obj-%02d.log", i), 2)...)
-	}
-	rep = run(fence - 1)
-	logReport(t, 2, rep)
-	require.NoError(t, rep.Err, "no key it wrote was the newer run's")
-	assert.EqualValues(t, 4, rep.Published, "it read only the new objects")
+	old := <-staleRep
+	logReport(t, 2, old)
+	require.NoError(t, old.Err)
+	assert.True(t, old.Complete(), "the old run's writes describe delivered objects and are accepted")
+	assert.EqualValues(t, 6, old.Acked, "the old run delivered too: at-least-once")
 
-	rep = run(fence + 1)
+	rep = a.rt.Run(context.Background(), a.pollJob(id, nil))
 	logReport(t, 3, rep)
 	require.NoError(t, rep.Err)
-	assert.Zero(t, rep.Published, "the new objects were delivered and recorded")
-	assertEach(t, a.sink.messages(), want, true)
+	require.True(t, rep.Complete())
+	assert.Zero(t, rep.Published)
+	assertEach(t, a.sink.messages(), want, false)
 }

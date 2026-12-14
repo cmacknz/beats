@@ -52,9 +52,13 @@ type pipeline struct {
 
 	mu      sync.Mutex
 	clients []*client
+	stopped bool // the run was cancelled: no client accepts events any more
 	stats   pipelineStats
 	failErr error
 	failed  sync.Once
+	// changed is poked whenever events are ACKed or abandoned or a batch
+	// fails, for waitAcked.
+	changed chan struct{}
 }
 
 type pipelineStats struct {
@@ -76,6 +80,7 @@ func newPipeline(info beat.Info, support processing.Supporter, next consumer.Log
 		sendCtx:    ctx,
 		cancelSend: cancel,
 		onFailure:  onFailure,
+		changed:    make(chan struct{}, 1),
 	}
 }
 
@@ -90,9 +95,23 @@ func (p *pipeline) ConnectWith(cfg beat.ClientConfig) (beat.Client, error) {
 	c.cond = sync.NewCond(&c.mu)
 	p.mu.Lock()
 	p.clients = append(p.clients, c)
+	c.closed = p.stopped
 	p.mu.Unlock()
 	go c.sendLoop()
 	return c, nil
+}
+
+// stopAccepting closes every client, so an input blocked in Publish on a
+// full queue returns when its run is cancelled. Events already queued are
+// still sent; drain bounds how long that may take.
+func (p *pipeline) stopAccepting() {
+	p.mu.Lock()
+	p.stopped = true
+	clients := append([]*client(nil), p.clients...)
+	p.mu.Unlock()
+	for _, c := range clients {
+		_ = c.Close()
+	}
 }
 
 // Disconnect is part of beat.Pipeline. A run uses drain instead.
@@ -150,6 +169,40 @@ func (p *pipeline) forget(c *client) {
 	}
 }
 
+func (p *pipeline) poke() {
+	select {
+	case p.changed <- struct{}{}:
+	default:
+	}
+}
+
+// waitAcked is the checkpoint barrier of a parked session: it waits until
+// every event published so far was ACKed, and so its cursor written,
+// without closing the clients, because the input keeps them for its next
+// run. It returns false when a batch failed, events were abandoned or ctx
+// ended first. The caller must know the input is between cycles, so nothing
+// is being published.
+func (p *pipeline) waitAcked(ctx context.Context) (bool, error) {
+	for {
+		p.mu.Lock()
+		st, failErr := p.stats, p.failErr
+		p.mu.Unlock()
+		switch {
+		case failErr != nil:
+			return false, failErr
+		case st.abandoned > 0:
+			return false, fmt.Errorf("%d events were abandoned", st.abandoned)
+		case st.acked == st.published:
+			return true, nil
+		}
+		select {
+		case <-p.changed:
+		case <-ctx.Done():
+			return false, fmt.Errorf("drain timed out with %d of %d events not acknowledged", st.published-st.acked, st.published)
+		}
+	}
+}
+
 func (p *pipeline) snapshot() pipelineStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -161,6 +214,7 @@ func (p *pipeline) fail(err error) {
 		p.mu.Lock()
 		p.failErr = err
 		p.mu.Unlock()
+		p.poke()
 		if p.onFailure != nil {
 			p.onFailure(err)
 		}
@@ -277,14 +331,17 @@ func (c *client) sendLoop() {
 		c.cond.Broadcast()
 		c.mu.Unlock()
 
+		if c.listener != nil {
+			// Runs input-cursor's ACK handler, which writes the cursor of
+			// the last event of the batch before returning. Counting the
+			// ACK only afterwards means "all ACKed" implies "cursor
+			// written".
+			c.listener.ACKEvents(n)
+		}
 		c.p.mu.Lock()
 		c.p.stats.acked += int64(n)
 		c.p.mu.Unlock()
-		if c.listener != nil {
-			// Runs input-cursor's ACK handler, which writes the cursor of
-			// the last event of the batch before returning.
-			c.listener.ACKEvents(n)
-		}
+		c.p.poke()
 	}
 }
 
@@ -295,6 +352,7 @@ func (c *client) abandonLocked() {
 	c.p.mu.Lock()
 	c.p.stats.abandoned += int64(len(c.queue))
 	c.p.mu.Unlock()
+	c.p.poke()
 	c.queue = nil
 }
 

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/consumer"
@@ -43,6 +44,13 @@ type Settings struct {
 	// Consumer receives every batch. It must return only once the batch is
 	// persisted; a nil error is the ACK.
 	Consumer consumer.Logs
+	// MaxParked is how many parked sessions the runtime keeps (see
+	// RunParked). When a new one would exceed it, the session unused for
+	// longest is closed. Zero means 1024.
+	MaxParked int
+	// ParkIdle closes a parked session that had no run for this long. Zero
+	// means never.
+	ParkIdle time.Duration
 }
 
 // Runtime runs jobs. It is safe for concurrent use; every Run is
@@ -50,6 +58,9 @@ type Settings struct {
 type Runtime struct {
 	s       Settings
 	support processing.Supporter
+
+	mu     sync.Mutex
+	parked map[string]*session
 }
 
 func New(s Settings) (*Runtime, error) {
@@ -65,10 +76,27 @@ func New(s Settings) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jobruntime: processing: %w", err)
 	}
-	return &Runtime{s: s, support: support}, nil
+	if s.MaxParked <= 0 {
+		s.MaxParked = 1024
+	}
+	return &Runtime{s: s, support: support, parked: map[string]*session{}}, nil
 }
 
-func (r *Runtime) Close() error { return r.support.Close() }
+// Close closes every parked session and the runtime. No run may be in
+// progress.
+func (r *Runtime) Close() error {
+	r.mu.Lock()
+	all := make([]*session, 0, len(r.parked))
+	for _, s := range r.parked {
+		all = append(all, s)
+	}
+	r.parked = map[string]*session{}
+	r.mu.Unlock()
+	for _, s := range all {
+		s.close(time.Second)
+	}
+	return r.support.Close()
+}
 
 // Job is one bounded run.
 type Job struct {
@@ -77,6 +105,9 @@ type Job struct {
 	ID string
 	// AssignmentID identifies this run.
 	AssignmentID string
+	// Revision identifies the job's config. A parked session is reused
+	// only by a run of the same revision.
+	Revision string
 	// Config is the input config as Fleet or a package compiles it,
 	// including type, processors, index, pipeline, fields and tags. The
 	// adapter interprets it.
@@ -176,6 +207,7 @@ const (
 	OriginUnknown    Origin = "unknown"
 	OriginCheckpoint Origin = "checkpoint" // resumed from a stored cursor
 	OriginInitial    Origin = "initial"    // no cursor, started from the config
+	OriginSession    Origin = "session"    // continued a parked session, in-memory state included
 )
 
 // Progress is the subset of the elastic/beats#55253 model a bounded run can
@@ -206,9 +238,8 @@ type Report struct {
 	Drained bool
 	// Persisted: every cursor write of the run succeeded.
 	Persisted bool
-	// Fenced: a cursor write was refused because a newer assignment owns
-	// the job.
-	Fenced       bool
+	// Parked: the input was kept alive for the job's next run (RunParked).
+	Parked       bool
 	CursorWrites int64
 	Progress     Progress
 	Duration     time.Duration
@@ -283,6 +314,8 @@ func (r *Runtime) run(ctx context.Context, job Job, input Input) (rep Report) {
 		cancelRun()
 	})
 
+	defer context.AfterFunc(runCtx, p.stopAccepting)()
+
 	var deadline time.Time
 	if job.Budget > 0 {
 		deadline = time.Now().Add(job.Budget)
@@ -326,7 +359,6 @@ func (r *Runtime) run(ctx context.Context, job Job, input Input) (rep Report) {
 	rep.Acked = stats.acked
 	rep.Drained = drained
 	rep.Persisted = obs.writeErr == nil
-	rep.Fenced = obs.fenced
 	rep.CursorWrites = obs.writes
 	rep.Progress = progressOf(res, finished, obs)
 
