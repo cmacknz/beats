@@ -38,6 +38,7 @@ type PluginFactory func(log *logp.Logger, store statestore.States) v2.Plugin
 type Runtime struct {
 	core    *core.Runtime
 	plugins map[string]PluginFactory
+	log     *logp.Logger
 }
 
 // New returns a Runtime for the given plugins. Only inputs that collect
@@ -48,18 +49,44 @@ func New(s core.Settings, plugins map[string]PluginFactory) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{core: c, plugins: plugins}, nil
+	return &Runtime{core: c, plugins: plugins, log: s.Info.Logger}, nil
 }
 
 func (r *Runtime) Close() error { return r.core.Close() }
 
-// Run runs one bounded run of a Filebeat input. See core.Runtime.Run.
+// Run runs one bounded run of a Filebeat input. The input says how: one
+// whose plugin is Stateful stays parked between its runs (RunParked), any
+// other is created for the run and closed after it (RunOnce).
 func (r *Runtime) Run(ctx context.Context, job core.Job) core.Report {
+	if r.stateful(job) {
+		return r.RunParked(ctx, job)
+	}
+	return r.RunOnce(ctx, job)
+}
+
+// stateful reports whether the job's input declares that it carries state
+// in memory between cycles.
+func (r *Runtime) stateful(job core.Job) bool {
+	inputType, err := job.Config.String("type", -1)
+	if err != nil {
+		return false
+	}
+	factory, ok := r.plugins[inputType]
+	if !ok {
+		return false
+	}
+	return factory(r.log, nil).Stateful
+}
+
+// RunOnce creates the input for this run and closes it afterwards, whatever
+// its plugin says. See core.Runtime.Run.
+func (r *Runtime) RunOnce(ctx context.Context, job core.Job) core.Report {
 	return r.core.Run(ctx, job, r.runInput)
 }
 
 // RunParked runs one bounded run of a Filebeat input that stays parked,
-// alive but idle, between its runs, so the next run of the same job
+// whatever its plugin says; Run chooses it for a Stateful input. Parked,
+// the input stays alive but idle between its runs, so the next run of the same job
 // continues from its in-memory state. See core.Runtime.RunParked. CEL needs
 // it: a CEL program persists only its cursor, and many integrations keep
 // their pagination or their session in the rest of state.
@@ -141,7 +168,7 @@ func (r *Runtime) start(ctx context.Context, job core.Job, env core.Env, schedul
 		return fmt.Errorf("input settings: %w", err)
 	}
 
-	return inp.Run(v2.Context{
+	inputCtx := v2.Context{
 		Logger:          log,
 		ID:              job.ID,
 		IDWithoutName:   job.ID,
@@ -150,7 +177,8 @@ func (r *Runtime) start(ctx context.Context, job core.Job, env core.Env, schedul
 		Cancelation:     ctx,
 		MetricsRegistry: monitoring.NewRegistry(),
 		Scheduler:       scheduler,
-	}, connector)
+	}
+	return inp.Run(inputCtx.WithStatusReporter(env.Status), connector)
 }
 
 func result(res v2.RunResult) core.Result {

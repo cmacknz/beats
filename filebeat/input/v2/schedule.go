@@ -165,6 +165,12 @@ func (o *Once) Run(ctx context.Context, _ Pace, cycle Cycle) error {
 	if err != nil {
 		return err
 	}
+	// A cycle that returns after ctx ended did not finish, whatever it
+	// says: a client that is closing drops events without telling the
+	// input, so "nothing more to collect" may only mean "stopped".
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	o.record(res)
 	return nil
 }
@@ -245,6 +251,12 @@ func (t *Triggered) Run(ctx context.Context, _ Pace, cycle Cycle) error {
 		t.mu.Unlock()
 
 		res, err := cycle(ctx, budget)
+
+		if err == nil {
+			// As in Once: a cycle that returns after ctx ended did not
+			// finish.
+			err = ctx.Err()
+		}
 
 		t.mu.Lock()
 		t.running--

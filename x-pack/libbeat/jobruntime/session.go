@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/elastic/beats/v7/pkg/logp"
@@ -51,6 +52,7 @@ type session struct {
 	exited  chan struct{}
 	exitErr error
 	onClose []func()
+	health  *healthRecorder
 
 	// Guarded by Runtime.mu.
 	busy     bool
@@ -97,11 +99,15 @@ func (r *Runtime) runParked(ctx context.Context, job Job, newInput func() Parked
 	tickCtx, cancelTick := context.WithCancel(ctx)
 	defer cancelTick()
 	defer context.AfterFunc(s.ctx, cancelTick)()
-	var deadline time.Time
+	var (
+		deadline    time.Time
+		hardStopped atomic.Bool
+	)
 	if job.Budget > 0 {
 		deadline = time.Now().Add(job.Budget)
 		hard := time.AfterFunc(job.Budget+hardStop, func() {
 			s.log.Warnw("budget overrun, cancelling the run", "budget", job.Budget, "hard_stop", hardStop)
+			hardStopped.Store(true)
 			cancelTick()
 		})
 		defer hard.Stop()
@@ -124,7 +130,7 @@ func (r *Runtime) runParked(ctx context.Context, job Job, newInput func() Parked
 		t = <-done
 		t.finished = false
 	}
-	cancelled := !t.finished && ctx.Err() != nil
+	cancelled := !t.finished && (ctx.Err() != nil || hardStopped.Load())
 
 	// The checkpoint barrier. A cycle that finished leaves the input idle
 	// with its clients open: wait for the ACKs without closing them.
@@ -168,10 +174,9 @@ func (r *Runtime) runParked(ctx context.Context, job Job, newInput func() Parked
 	rep.Persisted = obs.writeErr == nil
 	rep.CursorWrites = obs.writes
 	rep.Parked = park
+	rep.Continued = resumed
 	rep.Progress = progressOf(t.res, t.finished, obs)
-	if resumed {
-		rep.Progress.Origin = OriginSession
-	}
+	rep.Health = s.health.get()
 
 	switch {
 	case drainErr != nil:
@@ -267,9 +272,9 @@ func (r *Runtime) acquire(job Job, newInput func() Parked) (s *session, resumed 
 func (r *Runtime) open(job Job, in Parked) (*session, error) {
 	log := r.s.Info.Logger.With("job.id", job.ID)
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{id: job.ID, revision: job.Revision, log: log, in: in, ctx: ctx, cancel: cancel, exited: make(chan struct{})}
+	s := &session{id: job.ID, revision: job.Revision, log: log, in: in, ctx: ctx, cancel: cancel, exited: make(chan struct{}), health: &healthRecorder{}}
 
-	env := Env{Logger: log, onClose: &s.onClose}
+	env := Env{Logger: log, Status: s.health, onClose: &s.onClose}
 	if job.Store.URL != "" {
 		// The store outlives the input's context: the events drained after
 		// a stop still write their cursor.

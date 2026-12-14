@@ -252,7 +252,7 @@ func TestRunExhaustsAndResumes(t *testing.T) {
 	defer srv.Close()
 	id := uniqueID(t)
 
-	rep := e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep := e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	assert.Equal(t, core.OutcomeExhausted, rep.Outcome)
@@ -265,7 +265,7 @@ func TestRunExhaustsAndResumes(t *testing.T) {
 
 	// Nothing new: the next run resumes from the stored cursor and
 	// publishes nothing.
-	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	assert.Equal(t, int64(0), rep.Published)
@@ -274,14 +274,14 @@ func TestRunExhaustsAndResumes(t *testing.T) {
 
 	// New data arrives between runs: the next run picks up only that.
 	api.add(7)
-	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	assert.Equal(t, int64(7), rep.Published)
 	assertExactlyOnce(t, e.sink.messages(), 30)
 
 	// And the cursor of that last run was persisted: nothing is sent again.
-	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.Equal(t, int64(0), rep.Published, "the previous run's cursor was persisted")
 	assertExactlyOnce(t, e.sink.messages(), 30)
@@ -299,7 +299,7 @@ func TestBudgetSplitsBackfillAcrossRuns(t *testing.T) {
 	for runs = 1; runs <= 20; runs++ {
 		j := e.job(id, srv.URL, nil)
 		j.Budget = 450 * time.Millisecond
-		rep := e.rt.Run(context.Background(), j)
+		rep := e.rt.RunOnce(context.Background(), j)
 		require.NoError(t, rep.Err)
 		require.True(t, rep.Complete(), "%+v", rep)
 		t.Logf("run %d: outcome=%s reason=%q published=%d duration=%s phase=%s", runs, rep.Outcome, rep.Reason, rep.Published, rep.Duration, rep.Progress.Phase)
@@ -333,7 +333,7 @@ func TestDeliveryFailureKeepsCursor(t *testing.T) {
 		accepted.Add(int64(len(batch)))
 		return nil
 	}
-	rep := e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep := e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	assert.False(t, rep.Complete())
 	require.Error(t, rep.Err)
 	assert.False(t, rep.Drained)
@@ -347,7 +347,7 @@ func TestDeliveryFailureKeepsCursor(t *testing.T) {
 	// failing, that part is sent again: at-least-once, as in Filebeat.
 	// Nothing is lost, and only the partial page repeats.
 	e.sink.fail = nil
-	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	got := e.sink.messages()
@@ -376,7 +376,7 @@ func TestStopMidRunDrains(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(700*time.Millisecond, cancel)
-	rep := e.rt.Run(ctx, e.job(id, srv.URL, nil))
+	rep := e.rt.RunOnce(ctx, e.job(id, srv.URL, nil))
 	t.Logf("stopped run: %+v", rep)
 	assert.True(t, rep.Cancelled)
 	assert.True(t, rep.Drained, "events published before the stop were delivered")
@@ -386,7 +386,7 @@ func TestStopMidRunDrains(t *testing.T) {
 	assert.Less(t, rep.Published, int64(200))
 
 	e.sink.delay = 0
-	rep = e.rt.Run(context.Background(), e.job(id, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(id, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	assert.True(t, rep.Complete(), "%+v", rep)
 	// CEL sends a page's cursor with its last event. A stop in the middle
@@ -444,7 +444,7 @@ func TestConcurrentJobsAreIndependent(t *testing.T) {
 				j := e.job(id, srv.URL, nil)
 				j.Budget = 100 * time.Millisecond
 				for {
-					rep := rt.Run(context.Background(), j)
+					rep := rt.RunOnce(context.Background(), j)
 					if !assert.NoError(t, rep.Err) || !assert.True(t, rep.Complete()) {
 						return
 					}
@@ -486,7 +486,7 @@ func TestEventsCarryInputProcessing(t *testing.T) {
 	})
 	rt, err := New(core.Settings{Info: e.info, Consumer: c}, testPlugins)
 	require.NoError(t, err)
-	rep := rt.Run(context.Background(), e.job(uniqueID(t), srv.URL, map[string]any{
+	rep := rt.RunOnce(context.Background(), e.job(uniqueID(t), srv.URL, map[string]any{
 		"tags":     []string{"forwarded", "preserve_original_event"},
 		"pipeline": "logs-proto.items-1.0.0",
 	}))

@@ -21,6 +21,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/elastic/beats/v7/libbeat/management/status"
+
 	core "github.com/elastic/beats/v7/x-pack/libbeat/jobruntime"
 )
 
@@ -89,7 +91,7 @@ func TestUnparkedStatePagingMakesNoProgress(t *testing.T) {
 	for range 4 {
 		j := statePagingJob(e, id, srv.URL)
 		j.Budget = 450 * time.Millisecond
-		rep := e.rt.Run(context.Background(), j)
+		rep := e.rt.RunOnce(context.Background(), j)
 		require.NoError(t, rep.Err)
 		require.True(t, rep.Complete())
 		require.Equal(t, core.OutcomeMore, rep.Outcome)
@@ -119,12 +121,11 @@ func TestParkedKeepsStateBetweenRuns(t *testing.T) {
 		require.NoError(t, rep.Err)
 		require.True(t, rep.Complete(), "%+v", rep)
 		require.True(t, rep.Parked)
-		t.Logf("run %d: outcome=%s published=%d origin=%s duration=%s", runs, rep.Outcome, rep.Published, rep.Progress.Origin, rep.Duration)
-		if runs == 1 {
-			assert.Equal(t, core.OriginInitial, rep.Progress.Origin)
-		} else {
-			assert.Equal(t, core.OriginSession, rep.Progress.Origin)
-		}
+		t.Logf("run %d: outcome=%s published=%d continued=%v duration=%s", runs, rep.Outcome, rep.Published, rep.Continued, rep.Duration)
+		// Origin is where the input started reading, and stays so; whether
+		// a run continued the parked input is its own flag.
+		assert.Equal(t, core.OriginInitial, rep.Progress.Origin)
+		assert.Equal(t, runs > 1, rep.Continued)
 		if rep.Outcome == core.OutcomeExhausted {
 			break
 		}
@@ -167,6 +168,7 @@ func TestParkedSessionLostResumesFromCursor(t *testing.T) {
 	rep = e.rt.RunParked(context.Background(), job("1"))
 	require.NoError(t, rep.Err)
 	assert.Equal(t, core.OriginCheckpoint, rep.Progress.Origin)
+	assert.False(t, rep.Continued)
 	assert.EqualValues(t, 4, rep.Published)
 
 	api.add(3)
@@ -238,7 +240,7 @@ func TestParkedIdleRunMakesNoStoreRequests(t *testing.T) {
 
 	parkedID, unparkedID := uniqueID(t)+"-p", uniqueID(t)+"-u"
 	require.NoError(t, e.rt.RunParked(context.Background(), e.job(parkedID, srv.URL, nil)).Err)
-	require.NoError(t, e.rt.Run(context.Background(), e.job(unparkedID, srv.URL, nil)).Err)
+	require.NoError(t, e.rt.RunOnce(context.Background(), e.job(unparkedID, srv.URL, nil)).Err)
 
 	requests.Store(0)
 	rep := e.rt.RunParked(context.Background(), e.job(parkedID, srv.URL, nil))
@@ -247,7 +249,7 @@ func TestParkedIdleRunMakesNoStoreRequests(t *testing.T) {
 	require.Zero(t, rep.Published)
 	parked := requests.Swap(0)
 
-	rep = e.rt.Run(context.Background(), e.job(unparkedID, srv.URL, nil))
+	rep = e.rt.RunOnce(context.Background(), e.job(unparkedID, srv.URL, nil))
 	require.NoError(t, rep.Err)
 	require.Zero(t, rep.Published)
 	unparked := requests.Load()
@@ -281,13 +283,14 @@ func TestStuckDestinationDoesNotHoldTheRun(t *testing.T) {
 				if parked {
 					done <- e.rt.RunParked(context.Background(), j)
 				} else {
-					done <- e.rt.Run(context.Background(), j)
+					done <- e.rt.RunOnce(context.Background(), j)
 				}
 			}()
 			select {
 			case rep := <-done:
 				t.Logf("returned after %s: published=%d acked=%d drained=%v err=%v", time.Since(start), rep.Published, rep.Acked, rep.Drained, rep.Err)
 				assert.False(t, rep.Complete())
+				assert.True(t, rep.Cancelled, "the hard stop cut the run")
 				assert.False(t, rep.Drained)
 				assert.False(t, rep.Parked)
 				assert.Zero(t, rep.Acked)
@@ -296,5 +299,72 @@ func TestStuckDestinationDoesNotHoldTheRun(t *testing.T) {
 				t.Fatal("the run did not return")
 			}
 		})
+	}
+}
+
+// Run parks an input whose plugin says it is Stateful, and no other: the
+// host does not choose.
+func TestRunParksStatefulInputs(t *testing.T) {
+	e := newEnv(t)
+	api := &sincePageAPI{n: 100, pageDelay: 100 * time.Millisecond}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	id := uniqueID(t)
+
+	for run := 1; run <= 20; run++ {
+		j := statePagingJob(e, id, srv.URL)
+		j.Budget = 450 * time.Millisecond
+		rep := e.rt.Run(context.Background(), j)
+		require.NoError(t, rep.Err)
+		require.True(t, rep.Parked, "cel is stateful")
+		if rep.Outcome == core.OutcomeExhausted {
+			break
+		}
+	}
+	assertExactlyOnce(t, e.sink.messages(), 100)
+}
+
+// A run that delivered and saved everything is Complete even when the input
+// could not do its work. The report carries the input's own status, so a
+// source that rejects every request does not look like one with no data.
+func TestReportCarriesInputHealth(t *testing.T) {
+	e := newEnv(t)
+	var reject atomic.Bool
+	reject.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reject.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":["ok"]}`))
+	}))
+	defer srv.Close()
+	// The usual integration shape: a failed request becomes one error event.
+	// CEL reports itself running again when it next publishes events.
+	program := `get(state.url).as(resp, resp.StatusCode == 200 ?
+		{"events": resp.Body.decode_json().items.map(i, {"message": i}), "want_more": false}
+	:
+		{"events": {"error": {"code": string(resp.StatusCode), "message": "GET: " + string(resp.Body)}}, "want_more": false})`
+
+	for _, parked := range []bool{false, true} {
+		reject.Store(true)
+		j := e.job(uniqueID(t), srv.URL, map[string]any{"program": program})
+		run := e.rt.RunOnce
+		if parked {
+			run = e.rt.RunParked
+		}
+		rep := run(context.Background(), j)
+		t.Logf("parked=%v, source rejects: complete=%v outcome=%s health=%s %q", parked, rep.Complete(), rep.Outcome, rep.Health.Status, rep.Health.Message)
+		assert.True(t, rep.Complete(), "the error event was delivered")
+		assert.Equal(t, status.Degraded, rep.Health.Status)
+		assert.False(t, rep.Health.Healthy())
+		assert.Contains(t, rep.Health.Message, "401")
+
+		reject.Store(false)
+		rep = run(context.Background(), j)
+		assert.True(t, rep.Complete())
+		assert.Equal(t, status.Running, rep.Health.Status, "the input recovered")
+		assert.True(t, rep.Health.Healthy())
 	}
 }

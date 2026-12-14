@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/collector/consumer"
 
 	"github.com/elastic/beats/v7/libbeat/beat"
+	"github.com/elastic/beats/v7/libbeat/management/status"
 	"github.com/elastic/beats/v7/libbeat/publisher/processing"
 	"github.com/elastic/beats/v7/libbeat/statestore"
 	conf "github.com/elastic/beats/v7/pkg/config"
@@ -176,6 +177,9 @@ type Env struct {
 	States statestore.States
 	// Deadline is the end of the cooperative budget; zero means none.
 	Deadline time.Time
+	// Status receives the input's health. Adapters hand it to the input as
+	// its status reporter; the runtime puts the last status in the Report.
+	Status status.StatusReporter
 
 	onClose *[]func()
 }
@@ -207,11 +211,12 @@ const (
 	OriginUnknown    Origin = "unknown"
 	OriginCheckpoint Origin = "checkpoint" // resumed from a stored cursor
 	OriginInitial    Origin = "initial"    // no cursor, started from the config
-	OriginSession    Origin = "session"    // continued a parked session, in-memory state included
 )
 
 // Progress is the subset of the elastic/beats#55253 model a bounded run can
-// fill for any cursor input.
+// fill for any cursor input. Origin is where the input instance started
+// reading, as in #55253: for a parked input that is when it was created, not
+// the start of this run (see Report.Continued).
 type Progress struct {
 	Phase          Phase
 	Origin         Origin
@@ -239,11 +244,55 @@ type Report struct {
 	// Persisted: every cursor write of the run succeeded.
 	Persisted bool
 	// Parked: the input was kept alive for the job's next run (RunParked).
-	Parked       bool
+	Parked bool
+	// Continued: the run continued an input an earlier run left parked,
+	// its in-memory state included. False means the input was created for
+	// this run and started from the stored cursor.
+	Continued bool
+	// Health is the last status the input reported. Whether a run is
+	// Complete says its events were accepted and its cursor saved; it does
+	// not say the input is healthy. An input that could not reach its
+	// source usually finishes its cycle and reports Degraded here.
+	Health       Health
 	CursorWrites int64
 	Progress     Progress
 	Duration     time.Duration
 	Err          error
+}
+
+// Health is an input's status, as it reports it to Elastic Agent.
+type Health struct {
+	Status  status.Status
+	Message string
+}
+
+// Healthy is false when the input reported itself degraded or failed.
+func (h Health) Healthy() bool {
+	return h.Status != status.Degraded && h.Status != status.Failed
+}
+
+// healthRecorder is the status.StatusReporter of an input: it keeps the
+// last status reported. Stopping and Stopped are skipped: an input created
+// for one run reports them at the end of every run, and they say nothing
+// about its health.
+type healthRecorder struct {
+	mu   sync.Mutex
+	last Health
+}
+
+func (h *healthRecorder) UpdateStatus(s status.Status, msg string) {
+	if s == status.Stopping || s == status.Stopped {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.last = Health{Status: s, Message: msg}
+}
+
+func (h *healthRecorder) get() Health {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.last
 }
 
 // Complete is the success condition: the input finished, every event is
@@ -326,12 +375,14 @@ func (r *Runtime) run(ctx context.Context, job Job, input Input) (rep Report) {
 		defer hard.Stop()
 	}
 
+	health := &healthRecorder{}
 	res, finished, runErr := input(runCtx, job, Env{
 		Logger:   log,
 		Info:     info,
 		Pipeline: p,
 		States:   states,
 		Deadline: deadline,
+		Status:   health,
 		onClose:  &onClose,
 	})
 	cancelled := runCtx.Err() != nil
@@ -361,6 +412,7 @@ func (r *Runtime) run(ctx context.Context, job Job, input Input) (rep Report) {
 	rep.Persisted = obs.writeErr == nil
 	rep.CursorWrites = obs.writes
 	rep.Progress = progressOf(res, finished, obs)
+	rep.Health = health.get()
 
 	switch {
 	case drainErr != nil:

@@ -79,6 +79,9 @@ func Plugin(log *logp.Logger, store statestore.States) v2.Plugin {
 		Name:      inputName,
 		Stability: feature.Stable,
 		Manager:   NewInputManager(log, store),
+		// A program's state other than its cursor is kept in memory
+		// between evaluations and between intervals.
+		Stateful: true,
 	}
 }
 

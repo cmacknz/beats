@@ -91,11 +91,12 @@ func (js *jobStore) observation() storeObservation {
 }
 
 // beginRun resets what is observed per run. A parked session keeps one
-// store over many runs.
+// store over many runs; where it started and when it last checkpointed
+// stay.
 func (js *jobStore) beginRun() {
 	js.mu.Lock()
 	defer js.mu.Unlock()
-	js.obs.writes, js.obs.writeErr, js.obs.lastCheckpoint = 0, nil, time.Time{}
+	js.obs.writes, js.obs.writeErr = 0, nil
 }
 
 // backendRegistry is the backend.Registry the statestore.Registry wraps.
